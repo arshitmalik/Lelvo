@@ -54,6 +54,15 @@ import Foundation
         #expect(p.items.map(\.inTrash) == [nil])
     }
 
+    @Test func aPartnersPhotoIsMarkedUnlessOneCopyIsYours() {
+        let partner = TakeoutSidecar(takenAt: Date(timeIntervalSince1970: 1), fromPartner: true)
+        let p = plan([entry("Photos from 2019/IMG_1.jpg"), entry("Photos from 2019/IMG_2.jpg", crc: 2), entry("Goa/IMG_2.jpg", crc: 2)],
+                     sidecars: ["Photos from 2019/IMG_1.jpg.json": partner, "Photos from 2019/IMG_2.jpg.json": partner,
+                                "Goa/IMG_2.jpg.json": taken(1)])
+        #expect(p.items.map(\.fromPartner) == [true, nil])
+        #expect(p.items.map(\.inTrash) == [nil, nil])
+    }
+
     @Test func aPhotoWithoutAJSONFileIsNeverTakenForTrash() {
         #expect(plan([entry("Trash/IMG_1.jpg")], allFilesAdded: true).items.map(\.inTrash) == [nil])
     }

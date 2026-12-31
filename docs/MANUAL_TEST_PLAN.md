@@ -749,6 +749,7 @@ Moved into the main plan: Mac runs every row that applies, plus Phase M.
 | B.8 | Zip bigger than free phone space                     | ☐   | ☐   |        |       |
 | B.9 | Non-English Takeout folder names                     | ☐   | ☐   |        |       |
 | B.10 | Photos in Google's trash stay out until included    | ☐   | ☐   |        |       |
+| B.11 | Partner's photos: in by default, out when turned off | ☐   | ☐   |        |       |
 
 ---
 

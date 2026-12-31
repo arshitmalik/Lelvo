@@ -27,6 +27,14 @@ import Foundation
         #expect(try #require(sidecar(#"{"title":"a.jpg","trashed":true}"#)).trashed == true)
     }
 
+    @Test func partnerSharingIsReadFromItsPresence() throws {
+        #expect(try #require(sidecar(full)).fromPartner == nil)
+        #expect(try #require(sidecar(#"{"title":"a.jpg","googlePhotosOrigin":{"fromPartnerSharing":{}}}"#)).fromPartner == true)
+        #expect(try #require(sidecar(#"{"title":"a.jpg","googlePhotosOrigin":{"fromPartnerSharing":{"x":[1]}}}"#)).fromPartner == true)
+        #expect(try #require(sidecar(#"{"title":"a.jpg","googlePhotosOrigin":{"fromPartnerSharing":null}}"#)).fromPartner == nil)
+        #expect(try #require(sidecar(#"{"title":"a.jpg","googlePhotosOrigin":{"webUpload":{}}}"#)).fromPartner == nil)
+    }
+
     @Test func aPlanSavedByAnOlderVersionStillOpens() throws {
         let old = Data(#"{"title":"a.jpg","favorite":true}"#.utf8)
         #expect(try JSONDecoder().decode(TakeoutSidecar.self, from: old) == TakeoutSidecar(title: "a.jpg", favorite: true))

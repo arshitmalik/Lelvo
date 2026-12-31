@@ -11,9 +11,11 @@ public struct TakeoutSidecar: Equatable, Sendable, Codable {
     public var favorite: Bool
     /// It was in Google's trash when the export was made. Optional, so an import planned by an older version still opens.
     public var trashed: Bool?
+    /// A partner took it and shared it with this account. Optional for the same reason.
+    public var fromPartner: Bool?
 
     public init(title: String? = nil, takenAt: Date? = nil, latitude: Double? = nil, longitude: Double? = nil,
-                altitude: Double? = nil, favorite: Bool = false, trashed: Bool? = nil) {
+                altitude: Double? = nil, favorite: Bool = false, trashed: Bool? = nil, fromPartner: Bool? = nil) {
         self.title = title
         self.takenAt = takenAt
         self.latitude = latitude
@@ -21,6 +23,7 @@ public struct TakeoutSidecar: Equatable, Sendable, Codable {
         self.altitude = altitude
         self.favorite = favorite
         self.trashed = trashed
+        self.fromPartner = fromPartner
     }
 
     public static func parse(_ data: Data) -> TakeoutSidecar? {
@@ -37,7 +40,8 @@ public struct TakeoutSidecar: Equatable, Sendable, Codable {
                               latitude: place?.latitude, longitude: place?.longitude,
                               altitude: place.flatMap { $0.altitude },
                               favorite: raw.favorited ?? false,
-                              trashed: raw.trashed == true ? true : nil)
+                              trashed: raw.trashed == true ? true : nil,
+                              fromPartner: raw.googlePhotosOrigin?.fromPartnerSharing == nil ? nil : true)
     }
 
     private struct Raw: Decodable {
@@ -48,6 +52,16 @@ public struct TakeoutSidecar: Equatable, Sendable, Codable {
         var geoDataExif: Geo?
         var favorited: Bool?
         var trashed: Bool?
+        var googlePhotosOrigin: Origin?
+    }
+
+    /// Google adds an empty `fromPartnerSharing` object to a partner's photo; only its presence means something.
+    private struct Origin: Decodable {
+        var fromPartnerSharing: Present?
+
+        struct Present: Decodable {
+            init(from decoder: Decoder) throws {}
+        }
     }
 
     struct Time: Decodable {

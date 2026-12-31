@@ -41,6 +41,8 @@ public struct TakeoutPlannedItem: Sendable, Equatable, Codable {
     public var uploadedSeparately: [String]? = nil
     /// Every JSON file Google wrote for it says it was in the trash. One copy outside the trash is enough to keep it.
     public var inTrash: Bool? = nil
+    /// Every JSON file Google wrote for it says a partner shared it.
+    public var fromPartner: Bool? = nil
 }
 
 /// Albums and favourite for an item imported in an earlier run (an album copy that came in a later zip).
@@ -169,7 +171,8 @@ public enum TakeoutPlanner {
                 pairedVideo: video?.first, edited: edit?.first,
                 copies: Array(own.dropFirst()) + (video?.dropFirst() ?? []) + (edit?.dropFirst() ?? []),
                 albums: titles, sidecar: sidecar, dateSource: dateSource,
-                inTrash: !ownSidecars.isEmpty && ownSidecars.allSatisfy { $0.trashed == true } ? true : nil))
+                inTrash: !ownSidecars.isEmpty && ownSidecars.allSatisfy { $0.trashed == true } ? true : nil,
+                fromPartner: !ownSidecars.isEmpty && ownSidecars.allSatisfy { $0.fromPartner == true } ? true : nil))
         }
         return plan
     }

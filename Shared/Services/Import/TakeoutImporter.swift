@@ -21,6 +21,7 @@ private enum TakeoutImportMemory {
     static let notMediaKey = "takeoutNotMediaCount"
     static let notesKey = "takeoutNotedNames"
     static let includesTrashKey = "takeoutIncludesTrash"
+    static let leavesOutPartnerKey = "takeoutLeavesOutPartner"
 
     static var allFilesAdded: Bool {
         get { UserDefaults.standard.bool(forKey: allFilesKey) }
@@ -30,6 +31,11 @@ private enum TakeoutImportMemory {
     static var includesTrash: Bool {
         get { UserDefaults.standard.bool(forKey: includesTrashKey) }
         set { UserDefaults.standard.set(newValue, forKey: includesTrashKey) }
+    }
+
+    static var includesPartner: Bool {
+        get { !UserDefaults.standard.bool(forKey: leavesOutPartnerKey) }
+        set { UserDefaults.standard.set(!newValue, forKey: leavesOutPartnerKey) }
     }
 
     static var notMedia: Int {
@@ -58,8 +64,8 @@ enum TakeoutImportLists {
                 sorted(Array(Set(notes.filter(\.separate).map(\.name)))))
     }
 
-    /// Photos and videos of this zip that stay out because they were in Google's trash.
-    static func leftInTrash(sourceId: String, in store: LibraryStore) -> Int {
+    /// Photos and videos of this zip that stay out: from Google's trash, or a partner's when the user chose so.
+    static func leftOut(sourceId: String, in store: LibraryStore) -> Int {
         ((try? store.importItems(status: .skipped)) ?? []).filter { $0.0.sourceIds.contains(sourceId) }.count
     }
 
@@ -202,6 +208,8 @@ final class TakeoutImporter: ObservableObject {
     @Published private(set) var allFilesAdded = false
     /// Photos that were in Google's trash are left out unless the user turns this on.
     @Published private(set) var includesTrash = false
+    /// Photos a partner shared are imported unless the user turns this off (the partner may bring their own library).
+    @Published private(set) var includesPartner = true
     /// Why the import is waiting or stopped, in the same words backup uses for Wi-Fi.
     @Published private(set) var message: String?
 
@@ -275,13 +283,20 @@ final class TakeoutImporter: ObservableObject {
         }
     }
 
-    /// Leaves out or brings back the photos from Google's trash. The zips were already read, so only the index changes.
-    func setIncludesTrash(_ on: Bool) async throws {
+    /// Leaves out or brings back the photos from Google's trash, or the ones a partner shared. Nil keeps a choice as it
+    /// is. The zips were already read, so only the index changes.
+    func setIncludes(trash: Bool? = nil, partner: Bool? = nil) async throws {
         guard !isClearing, state != .importing, state != .cataloguing else {
             throw ImportFailure("Pause the import before changing this.")
         }
-        TakeoutImportMemory.includesTrash = on
-        includesTrash = on
+        if let trash {
+            TakeoutImportMemory.includesTrash = trash
+            includesTrash = trash
+        }
+        if let partner {
+            TakeoutImportMemory.includesPartner = partner
+            includesPartner = partner
+        }
         try await Task.detached { try self.updatePlannedStatuses() }.value
         await settle()
     }
@@ -315,12 +330,14 @@ final class TakeoutImporter: ObservableObject {
         try await Task.detached { try store.clearImport() }.value
         TakeoutImportMemory.allFilesAdded = false
         TakeoutImportMemory.includesTrash = false
+        TakeoutImportMemory.includesPartner = true
         TakeoutImportMemory.notMedia = 0
         TakeoutImportMemory.notes = []
         counts = [:]
         notMedia = 0
         allFilesAdded = false
         includesTrash = false
+        includesPartner = true
         message = nil
         state = .idle
     }
@@ -358,6 +375,7 @@ final class TakeoutImporter: ObservableObject {
             self.notMedia = snap.notMedia
             self.allFilesAdded = TakeoutImportMemory.allFilesAdded
             self.includesTrash = TakeoutImportMemory.includesTrash
+            self.includesPartner = TakeoutImportMemory.includesPartner
             if snap.noRows {
                 self.state = .idle
             } else if open == 0 {
@@ -461,12 +479,14 @@ final class TakeoutImporter: ObservableObject {
     nonisolated private func updatePlannedStatuses() throws {
         let known = Set(try env.store.importSources().map(\.id))
         let includesTrash = TakeoutImportMemory.includesTrash
+        let includesPartner = TakeoutImportMemory.includesPartner
         for (item, status, itemId) in try env.store.importItems(status: nil) {
             // A photo left out of a zip that was deleted since can't be brought back from here.
             if status == .skipped, !item.sourceIds.isSubset(of: known) { continue }
             if let next = TakeoutImportStep.planned(status: status, uploadStarted: itemId != nil,
                                                     waiting: item.dateSource == .waiting,
-                                                    leftOut: item.inTrash == true && !includesTrash) {
+                                                    leftOut: (item.inTrash == true && !includesTrash)
+                                                        || (item.fromPartner == true && !includesPartner)) {
                 try env.store.setImportStatus(key: item.key, status: next, itemId: itemId, error: nil)
             }
         }
@@ -506,6 +526,7 @@ final class TakeoutImporter: ObservableObject {
         if item.sidecar == nil, let sidecar = previous.sidecar {
             item.sidecar = sidecar
             item.inTrash = previous.inTrash
+            item.fromPartner = previous.fromPartner
             if sidecar.takenAt != nil { item.dateSource = .google }
         }
         if !previous.albums.isEmpty {

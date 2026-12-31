@@ -15,7 +15,7 @@ struct TakeoutImportView: View {
     @State private var deleteID: String?
     @State private var deleteNotMedia: [String] = []
     @State private var deleteSeparate: [String] = []
-    @State private var deleteTrash = 0
+    @State private var deleteLeftOut = 0
     @State private var confirmingCancel = false
     @State private var fixtureLoading = false
 
@@ -73,7 +73,10 @@ struct TakeoutImportView: View {
             mainActionSection
             if step == .finished, !model.importedIds.isEmpty { showImportedSection }
             if step != .empty { filesSection }
-            if showsTrash { trashSection }
+            if showsLeftOutChoices {
+                if model.trash > 0 { trashSection }
+                if model.partner > 0 { partnerSection }
+            }
             if showsAllFiles { allFilesSection }
             if showsNeedALook { needALookSection }
         }
@@ -170,10 +173,7 @@ struct TakeoutImportView: View {
     }
 
     /// Only while the photos can still be brought in: not during an import, and not once their zip is gone.
-    private var showsTrash: Bool {
-        guard model.trash > 0 else { return false }
-        return step == .ready || step == .resumable || step == .finished
-    }
+    private var showsLeftOutChoices: Bool { step == .ready || step == .resumable || step == .finished }
 
     private var needALookCount: Int {
         model.failed.count + model.undated.count + model.notImported.count + model.leftOut.count
@@ -397,7 +397,7 @@ struct TakeoutImportView: View {
             ? "1 photo or video is in \(StorageWords.current.yourLibrary)."
             : "\(imported.formatted()) photos and videos are in \(StorageWords.current.yourLibrary)."
         if !model.leftOut.isEmpty {
-            text += " \(model.leftOut.count.formatted()) from Google's trash \(model.leftOut.count == 1 ? "was" : "were") left out."
+            text += " \(model.leftOut.count.formatted()) \(model.leftOut.count == 1 ? "was" : "were") left out."
         }
         if model.already > 0 {
             text += " \(model.already.formatted()) \(model.already == 1 ? "was" : "were") already there."
@@ -570,11 +570,24 @@ struct TakeoutImportView: View {
         Section {
             Toggle("Include photos from Google's trash", isOn: Binding(
                 get: { importer.includesTrash },
-                set: { on in Task { await includeTrash(on) } }))
+                set: { on in Task { await include(trash: on) } }))
         } footer: {
             Text(model.trash == 1
                  ? "1 photo or video was in the trash in Google Photos. It's left out unless you turn this on."
                  : "\(model.trash.formatted()) photos and videos were in the trash in Google Photos. They're left out unless you turn this on.")
+        }
+    }
+
+    private var partnerSection: some View {
+        Section {
+            Toggle("Include photos from your partner", isOn: Binding(
+                get: { importer.includesPartner },
+                set: { on in Task { await include(partner: on) } }))
+        } footer: {
+            Text((model.partner == 1
+                  ? "1 photo or video was shared by your partner in Google Photos."
+                  : "\(model.partner.formatted()) photos and videos were shared by your partner in Google Photos.")
+                 + " Turn this off if they bring their own library.")
         }
     }
 
@@ -622,10 +635,10 @@ struct TakeoutImportView: View {
     /// The question, then every entry in this zip that was not imported as part of a photo or video.
     private var deleteMessage: String {
         var lines = ["Every photo and video in it is in \(StorageWords.current.yourLibrary)."]
-        if deleteTrash > 0 {
-            lines = [deleteTrash == 1
-                     ? "1 photo or video from Google's trash was not imported."
-                     : "\(deleteTrash.formatted()) photos and videos from Google's trash were not imported.",
+        if deleteLeftOut > 0 {
+            lines = [deleteLeftOut == 1
+                     ? "1 photo or video you left out was not imported."
+                     : "\(deleteLeftOut.formatted()) photos and videos you left out were not imported.",
                      "Every other photo and video in it is in \(StorageWords.current.yourLibrary)."]
         }
         if !deleteNotMedia.isEmpty {
@@ -695,9 +708,9 @@ struct TakeoutImportView: View {
         }
     }
 
-    private func includeTrash(_ on: Bool) async {
+    private func include(trash: Bool? = nil, partner: Bool? = nil) async {
         do {
-            try await importer.setIncludesTrash(on)
+            try await importer.setIncludes(trash: trash, partner: partner)
             reload()
         } catch {
             deleteError = error.localizedDescription
@@ -709,7 +722,7 @@ struct TakeoutImportView: View {
         Task {
             let store = AppEnvironment.shared.store
             let leftover = await Task.detached { TakeoutImportLists.leftovers(sourceId: id) }.value
-            deleteTrash = await Task.detached { TakeoutImportLists.leftInTrash(sourceId: id, in: store) }.value
+            deleteLeftOut = await Task.detached { TakeoutImportLists.leftOut(sourceId: id, in: store) }.value
             deleteNotMedia = leftover.notMedia
             deleteSeparate = leftover.separate
             deleteID = id
@@ -785,9 +798,9 @@ private struct TakeoutNeedALookView: View {
                 Section {
                     ForEach(Array(leftOut.enumerated()), id: \.offset) { _, name in Text(name) }
                 } header: {
-                    Text("In Google's trash")
+                    Text("Left out")
                 } footer: {
-                    Text("These weren't imported.")
+                    Text("In Google's trash, or shared by your partner. These weren't imported.")
                 }
             }
             if !notImported.isEmpty {
@@ -829,10 +842,12 @@ private final class TakeoutImportModel: ObservableObject {
     @Published private(set) var failed: [String] = []
     @Published private(set) var undated: [String] = []
     @Published private(set) var notImported: [String] = []
-    /// Names left out because they were in Google's trash.
+    /// Names left out: from Google's trash, or from a partner.
     @Published private(set) var leftOut: [String] = []
     /// How many from Google's trash the user can still include or leave out.
     @Published private(set) var trash = 0
+    /// The same for photos a partner shared.
+    @Published private(set) var partner = 0
     @Published private(set) var loaded = false
     /// The newest imported photos, for the strip under the progress.
     @Published private(set) var recent: [RecentThumb] = []
@@ -867,6 +882,7 @@ private final class TakeoutImportModel: ObservableObject {
             notImported = snapshot.notImported
             leftOut = snapshot.leftOut
             trash = snapshot.trash
+            partner = snapshot.partner
             importedIds = snapshot.importedIds
             loaded = true
             await loadRecent(snapshot.recentIds, generation: generation)
@@ -907,6 +923,7 @@ private final class TakeoutImportModel: ObservableObject {
         var notImported: [String]
         var leftOut: [String]
         var trash: Int
+        var partner: Int
         var recentIds: [String]
         var importedIds: Set<String>
     }
@@ -938,9 +955,8 @@ private final class TakeoutImportModel: ObservableObject {
         }
         let included = items.filter { $0.1 != .skipped }
         let known = Set(records.map(\.id))
-        let canInclude = items.filter { item, status, itemId in
-            item.inTrash == true && itemId == nil && status != .done && status != .duplicate
-                && item.sourceIds.isSubset(of: known)
+        let canChoose = items.filter { item, status, itemId in
+            itemId == nil && status != .done && status != .duplicate && item.sourceIds.isSubset(of: known)
         }
         return Snapshot(
             sources: sources,
@@ -955,7 +971,8 @@ private final class TakeoutImportModel: ObservableObject {
             undated: lists.undated,
             notImported: lists.notMedia,
             leftOut: lists.leftOut,
-            trash: canInclude.count,
+            trash: canChoose.filter { $0.0.inTrash == true }.count,
+            partner: canChoose.filter { $0.0.fromPartner == true }.count,
             recentIds: (try? store.recentImportedItemIds(limit: 6)) ?? [],
             importedIds: Set((try? store.recentImportedItemIds(limit: Int.max)) ?? []))
     }

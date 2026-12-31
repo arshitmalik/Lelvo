@@ -176,7 +176,8 @@ listed under **Imported without a date from Google** so you can check them.
 **What doesn't get imported?**
 Only photos and videos. Everything else is listed under **Not imported (not a photo or video)** and is never uploaded.
 Photos that didn't go through are listed under **Failed**. Photos that were in Google's trash are left out too, unless you
-turn on **Include photos from Google's trash** before you start.
+turn on **Include photos from Google's trash** before you start. Photos your partner shared with you are imported; turn
+off **Include photos from your partner** if they bring their own library.
 
 **Will photos I already backed up from my phone be uploaded again?**
 No. The same file is recognised and counted as already in your library. Google's albums and favourites are added to
