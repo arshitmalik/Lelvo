@@ -235,7 +235,7 @@ extension Collage {
         }.map(\.element)
     }
 
-    /// Like a group photo of people who were never in one: in one or two rows, as big as they fit. They are scaled by
+    /// Like a group photo of people who were never in one: in up to three rows, as big as they fit. They are scaled by
     /// their faces, so somebody photographed from far away stands beside a close-up at the same size.
     private static func together(_ people: [Photo], canvas: CGSize, variant: Int) -> [Piece] {
         var chosen = people
@@ -249,30 +249,41 @@ extension Collage {
         let heights = tall.map { min(max($0 / typical, 0.7), 1.35) }
         let shapes = chosen.map { p -> Double in p.subject!.width * p.aspect / p.subject!.height }
 
-        let twoRows = chosen.count > 3 && canvas.height >= canvas.width * 0.95
-        let back = twoRows ? Array(0..<chosen.count / 2) : []
-        let front = Array(back.count..<chosen.count)
+        // One to three rows, whichever makes the people biggest. A row stands half a person higher than the one in front.
+        let overlap = 0.12, step = 0.5, top = heights.max() ?? 1
+        let natural = chosen.indices.map { heights[$0] * shapes[$0] }
+        func split(_ rows: Int) -> [[Int]] {
+            var out: [[Int]] = [], next = 0
+            for r in 0..<rows {
+                // The front row, drawn last, gets the most.
+                let size = (chosen.count + r) / rows
+                out.append(Array(next..<(next + size)))
+                next += size
+            }
+            return out
+        }
+        /// Width of a row at a scale of 1, minus what neighbours cover.
+        func length(_ row: [Int]) -> Double {
+            row.map { natural[$0] }.reduce(0, +) - zip(row, row.dropFirst()).reduce(0) { $0 + min(natural[$1.0], natural[$1.1]) * overlap }
+        }
+        func scale(_ rows: [[Int]]) -> Double {
+            min(0.9 * canvas.height / (top * (1 + step * Double(rows.count - 1))), 0.95 * canvas.width / (rows.map(length).max() ?? 1))
+        }
+        let rows = (1...min(3, chosen.count)).map(split).max { scale($0) < scale($1) } ?? [Array(chosen.indices)]
+        let size = scale(rows)
         var pieces: [Piece] = []
-        func row(_ members: [Int], bottom: Double, tallest: Double, wide: Double) {
-            guard !members.isEmpty else { return }
-            let overlap = members.count > 1 ? 0.12 : 0
-            // Width at a height of 1, minus what neighbours cover.
-            let natural = members.map { heights[$0] * shapes[$0] }
-            let total = natural.reduce(0, +) - zip(natural, natural.dropFirst()).reduce(0) { $0 + min($1.0, $1.1) * overlap }
-            let top = members.map { heights[$0] }.max() ?? 1
-            let scale = min(wide / total, tallest / top)
-            var x = canvas.width / 2 - total * scale / 2
-            for (n, i) in members.enumerated() {
-                let width = natural[n] * scale, height = heights[i] * scale, subject = chosen[i].subject!
-                // A subject cut by the photo's own edge stands on the edge of the collage; a whole one gets some air.
+        for (r, row) in rows.enumerated() {
+            let bottom = canvas.height - step * top * size * Double(rows.count - 1 - r)
+            var x = canvas.width / 2 - length(row) * size / 2
+            for (n, i) in row.enumerated() {
+                let width = natural[i] * size, height = heights[i] * size, subject = chosen[i].subject!
+                // Somebody cut by the photo's own lower edge stands on the edge of the collage; a whole figure gets some air.
                 let lift = subject.maxY >= 0.97 ? 0 : 0.03 * canvas.height
                 pieces.append(Piece(id: chosen[i].id, style: .cutouts, frame: CGRect(x: x, y: bottom - lift - height, width: width, height: height),
                                     crop: subject, angle: 0))
-                if n + 1 < members.count { x += width - min(natural[n], natural[n + 1]) * scale * overlap }
+                if n + 1 < row.count { x += width - min(natural[i], natural[row[n + 1]]) * size * overlap }
             }
         }
-        row(back, bottom: canvas.height * 0.62, tallest: canvas.height * 0.54, wide: canvas.width * 0.92)
-        row(front, bottom: canvas.height, tallest: canvas.height * (twoRows ? 0.6 : 0.86), wide: canvas.width * 0.96)
         return pieces
     }
 }

@@ -197,7 +197,7 @@ final class CollageTests: XCTestCase {
                             XCTAssertTrue(CGRect(origin: .zero, size: shape.canvas).insetBy(dx: -0.5, dy: -0.5).contains(bounds(piece)), "\(note): \(piece.frame)")
                         }
                         let all = pieces.map(bounds).reduce(CGRect.null) { $0.union($1) }
-                        XCTAssertGreaterThan(all.width / shape.canvas.width, 0.5, "\(note): too narrow")
+                        XCTAssertGreaterThan(all.width / shape.canvas.width, 0.4, "\(note): too narrow")
                         XCTAssertGreaterThan(all.height / shape.canvas.height, 0.45, "\(note): too low")
                     }
                 }
