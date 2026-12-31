@@ -6,8 +6,8 @@ import LelvoCore
 struct SearchView: View {
     @EnvironmentObject private var search: SearchModel
     @EnvironmentObject private var gallery: GalleryModel
-    @ObservedObject private var pro = ProStore.shared
-    @State private var showProPaywall = false
+    @ObservedObject private var plus = PlusStore.shared
+    @State private var showPlusPaywall = false
     @State private var seeAll: SearchSuggestions.Category?
     @State private var oldestFirst = false
     @State private var statusChip: StatusChip = .all
@@ -57,10 +57,15 @@ struct SearchView: View {
                 }
             }
             .modifier(SearchField(text: $search.query, focused: $fieldFocused,
-                                  prompt: pro.isPro ? "Places, dates, things, text" : "Places, dates, media types",
+                                  prompt: plus.isPlus ? "Places, dates, things, text" : "Places, dates, media types",
                                   submit: { search.submit() }))
-            .onChange(of: search.query) { _, _ in search.run() }
-            .onChange(of: pro.isPro) { _, _ in search.run() }
+            .onChange(of: search.query) { _, newValue in
+                if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && statusChip != .all {
+                    statusChip = .all
+                }
+                search.run()
+            }
+            .onChange(of: plus.isPlus) { _, _ in search.run() }
             .onChange(of: search.choices) { _, _ in fieldFocused = false }
             .onAppear { search.load() }
             .task(id: ChipFilterKey(chip: statusChip, results: search.results, revision: gallery.revision)) {
@@ -89,7 +94,7 @@ struct SearchView: View {
                 chipFilteredIds = matched
                 chipFiltering = false
             }
-            .sheet(isPresented: $showProPaywall) { ProPaywallView() }
+            .sheet(isPresented: $showPlusPaywall) { PlusPaywallView(context: .smartSearch) }
         }
     }
 
@@ -106,21 +111,41 @@ struct SearchView: View {
     }
 
     @ViewBuilder private var results: some View {
-        if search.needsProForQuery {
-            ContentUnavailableView {
-                Label("Smart Search", systemImage: "sparkle.magnifyingglass")
-            } description: {
-                Text("“\(search.query)” matches text or things in your photos. That needs Lelvo Pro. Places and dates stay free.")
-            } actions: {
-                Button("Unlock Smart Search") { showProPaywall = true }
-                    .buttonStyle(.borderedProminent)
+        if search.needsPlusForQuery {
+            VStack(spacing: DS.Spacing.md) {
+                Image(systemName: "sparkle.magnifyingglass")
+                    .font(.title.weight(.semibold))
+                    .foregroundStyle(DS.ColorToken.brand)
+                    .frame(width: 56, height: 56)
+                    .background(DS.ColorToken.brandSoft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                HStack(spacing: 6) {
+                    Text("Smart Search")
+                        .font(.title3.weight(.bold))
+                    PlusBadge()
+                }
+                Text("“\(search.query)” matches text or scenes in your photos. Places, dates and albums stay free.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 300)
+                Button {
+                    showPlusPaywall = true
+                } label: {
+                    Text("Unlock Smart Search")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 10)
+                }
+                .buttonStyle(.borderedProminent)
             }
+            .padding(DS.Spacing.xl)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if search.results.isEmpty && search.isPending {
             // Results arrive a moment after the last letter; a spinner for that long would only flicker.
             Color.clear
         } else if search.results.isEmpty {
             EmptyStateView(systemImage: "magnifyingglass", title: "No Results",
-                           message: ProStore.offered
+                           message: (PlusStore.offered && PlusReleaseFlags.smartSearch)
                                ? "Try a place, a month or year, or something in the photo."
                                : "Try a place, a month or year, or a kind of photo.")
         } else {
@@ -129,6 +154,7 @@ struct SearchView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         Button {
+                            Haptics.selection()
                             withAnimation(.easeInOut(duration: 0.15)) { oldestFirst.toggle() }
                         } label: {
                             Label(oldestFirst ? "Oldest" : "Newest", systemImage: oldestFirst ? "arrow.up" : "arrow.down")
@@ -143,6 +169,7 @@ struct SearchView: View {
                         ForEach(StatusChip.allCases) { chip in
                             let on = statusChip == chip
                             Button {
+                                Haptics.selection()
                                 withAnimation(.easeInOut(duration: 0.15)) { statusChip = chip }
                             } label: {
                                 Text(chip.rawValue)

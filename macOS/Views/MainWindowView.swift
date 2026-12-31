@@ -9,7 +9,7 @@ enum SidebarItem: Hashable {
     case smart(String)
     case album(id: String, title: String)
     case backup, recentlyDeleted, locked
-    case search, map, memories
+    case search, map, memories, people
 
     var title: String {
         switch self {
@@ -26,6 +26,7 @@ enum SidebarItem: Hashable {
         case .search: return "Search"
         case .map: return "Map"
         case .memories: return "Memories"
+        case .people: return "People & Pets"
         }
     }
 
@@ -53,12 +54,14 @@ enum SidebarItem: Hashable {
         case .search: return "magnifyingglass"
         case .map: return "map"
         case .memories: return "photo.on.rectangle.angled"
+        case .people: return "person.2"
         }
     }
 
     var tint: Color {
         switch self {
         case .favorites: return .pink
+        case .people: return .purple
         case .notBackedUp: return .orange
         case .backup: return .green
         case .recentlyDeleted: return .secondary
@@ -128,7 +131,7 @@ final class MacLibraryIndex: ObservableObject {
 
     func filter(for item: SidebarItem) -> GalleryFilter? {
         switch item {
-        case .library, .backup, .recentlyDeleted, .search, .map, .memories: return nil
+        case .library, .backup, .recentlyDeleted, .search, .map, .memories, .people: return nil
         case .locked: return .locked
         case .favorites: return .favorites
         case .videos: return .videos
@@ -320,12 +323,12 @@ struct MainWindowView: View {
         }) {
             StorageChooserSheet { kind in
                 model.chosenStorage = kind
-                signInAfterChooser = kind == .telegram || kind == .drive
+                signInAfterChooser = kind != .lelvoCloud
                 model.showStorageChooser = false
             }
         }
         .sheet(isPresented: $model.turningOnBackup) {
-            OnboardingView(signInOnly: true) { model.turningOnBackup = false }
+            OnboardingView(signInOnly: true, onLeave: { model.turningOnBackup = false })
                 .environmentObject(model)
                 .frame(minWidth: 820, minHeight: 640)
         }
@@ -358,6 +361,8 @@ struct MainWindowView: View {
             NavigationStack { PhotoMapView { filter in MacGalleryView(item: .map, filter: filter) } }
         case .memories:
             NavigationStack { MemoriesView(model: memories) { filter in MacGalleryView(item: .memories, filter: filter) } }
+        case .people:
+            NavigationStack { PeopleView() }
         case let item:
             // Above the grid, not an inset: the grid is an AppKit collection view and would scroll under it.
             VStack(spacing: 0) {
@@ -380,8 +385,11 @@ struct MainWindowView: View {
 
 struct MacSidebar: View {
     @EnvironmentObject private var navigation: MacNavigation
+    @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var index: MacLibraryIndex
     @EnvironmentObject private var activity: BackupActivity
+    @ObservedObject private var plus = PlusStore.shared
+    @AppStorage(Prefs.Key.hideLockedFolderEntry) private var hideLockedFolderEntry = false
     @State private var albumsExpanded = true
     @State private var typesExpanded = true
 
@@ -392,6 +400,7 @@ struct MacSidebar: View {
                 row(.memories)
                 row(.search)
                 row(.map)
+                if PlusStore.offered && PlusReleaseFlags.people { row(.people) }
                 row(.favorites)
                 row(.videos)
                 row(.livePhotos)
@@ -400,7 +409,7 @@ struct MacSidebar: View {
                 row(.notBackedUp)
                 row(.cloudOnly)
                 row(.backup)
-                if ProStore.offered { row(.locked) }
+                if PlusStore.offered && model.onboardingComplete && !hideLockedFolderEntry { row(.locked) }
                 row(.recentlyDeleted)
             }
             if !index.smartTypes.isEmpty {
@@ -428,7 +437,7 @@ struct MacSidebar: View {
         Label {
             HStack(spacing: 6) {
                 Text(item.title).lineLimit(1)
-                if item == .locked { ProBadge() }
+                if (item == .locked || item == .people) && !plus.isPlus { PlusBadge() }
             }
         } icon: {
             Image(systemName: item.symbol).foregroundStyle(item.tint)

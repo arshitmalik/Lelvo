@@ -16,7 +16,6 @@ struct GalleryView: View {
     @EnvironmentObject private var model: GalleryModel
     @EnvironmentObject private var app: AppModel
     @ObservedObject private var restore = RestoreActivity.shared
-    @ObservedObject private var backup = BackupActivity.shared
     @AppStorage(Prefs.Key.gridColumns) private var columns = 4
     @State private var selecting = false
     @State private var selection = Set<String>()
@@ -70,7 +69,7 @@ struct GalleryView: View {
     @State private var playingAlbum: MemoriesModel.Card?
     @State private var showingAlbumMap = false
 
-    private struct FilterKey: Equatable { let revision: Int; let grouping: GalleryModel.Grouping; let size: Int; let takenOut: Int; let menu: GalleryFilter?; let oldestFirst: Bool }
+    private struct FilterKey: Equatable { let revision: Int; let grouping: GalleryModel.Grouping; let size: Int; let takenOut: Int; let menu: GalleryFilter?; let oldestFirst: Bool; let selecting: Bool }
     /// Entries taken out of this album here. The album filter holds the Photos ids it opened with, so without this
     /// they would stay on screen until the album is opened again.
     @State private var takenOut: Set<String> = []
@@ -134,7 +133,7 @@ struct GalleryView: View {
                 // No storage yet: the photos are this iPhone's, and this is how backup starts (D-008).
                 if !app.onboardingComplete && !backupCardDismissed && activeFilter == nil && !selecting {
                     TurnOnBackupCard(onDismiss: { withAnimation { backupCardDismissed = true } }) {
-                        app.showStorageChooser = true
+                        app.openStorageChooser()
                     }
                     .padding(.horizontal)
                     .padding(.vertical, 8)
@@ -153,7 +152,7 @@ struct GalleryView: View {
                     .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { showSaveAll = false } } }
             }
         }
-        .sheet(isPresented: $showProPaywall) { ProPaywallView() }
+        .sheet(isPresented: $showPlusPaywall) { PlusPaywallView(context: .lockedFolder) }
         .sheet(isPresented: $showJumpToDate) {
             JumpToDateSheet(datesNewestFirst: entries.compactMap(\.date)) { fraction in
                 scrubFraction = fraction
@@ -185,8 +184,14 @@ struct GalleryView: View {
             }
         }
         .task { if !model.loaded { await model.reload() } }
-        .task(id: FilterKey(revision: model.revision, grouping: grouping, size: filterSize, takenOut: takenOut.count, menu: menuFilter, oldestFirst: oldestFirst)) {
+        .task(id: FilterKey(revision: model.revision, grouping: grouping, size: filterSize, takenOut: takenOut.count, menu: menuFilter, oldestFirst: oldestFirst, selecting: selecting)) {
             let filter = self.activeFilter
+            // Fast path for the main unfiltered Photos tab: skip rebuilding a 27k-entry `entryById` dictionary on
+            // every incremental backup tick when the user isn't actively selecting items.
+            if filter == nil && !oldestFirst && !selecting && selection.isEmpty {
+                if !entryById.isEmpty { entryById = [:] }
+                return
+            }
             let folder = LockedFolderStore.shared
             let source: [GalleryEntry] = {
                 if filter?.needsAllEntries == true {
@@ -199,6 +204,8 @@ struct GalleryView: View {
             let wantsHeader = showsAlbumHeader
             let reverseOrder = oldestFirst
 
+            // Locked Folder is small and runs right after Face ID — build synchronously so the grid appears
+            // on the very first frame with zero lag or "Nothing here yet" flash (matching Apple Photos Hidden).
             if case .locked = filter {
                 var index: [String: GalleryEntry] = [:]
                 index.reserveCapacity(source.count)
@@ -267,7 +274,10 @@ struct GalleryView: View {
             AddToAlbumView(count: selection.count) { id, title in Task { await addToAlbum(id, title) } }
         }
         .confirmationDialog(
-            "Move \(pendingMoveToLocked?.count.formatted() ?? "") to Locked Folder?",
+            {
+                let count = pendingMoveToLocked?.count ?? 0
+                return count == 1 ? "Move 1 item to Locked Folder?" : "Move \(count.formatted()) items to Locked Folder?"
+            }(),
             isPresented: Binding(
                 get: { pendingMoveToLocked != nil },
                 set: { if !$0 { pendingMoveToLocked = nil } }
@@ -355,7 +365,9 @@ struct GalleryView: View {
         // In a ZStack so only the grid reaches under the bars (an album's cover goes up behind them); the date
         // scrubber stays inside the safe area.
         ZStack(alignment: .trailing) {
-            NativePhotoGrid(entries: entries, sections: sections, dataVersion: gridVersion, columns: $columns, grouping: grouping,
+            NativePhotoGrid(entries: entries, sections: sections, dataVersion: gridVersion,
+                            patchedEntries: (shown == nil && activeFilter == nil && !oldestFirst) ? model.lastPatchedEntries : [],
+                            columns: $columns, grouping: grouping,
                             selecting: selecting, selection: $selection, scrubFraction: scrubFraction, scrubToken: scrubToken, motion: motion,
                             onLongPress: { entry in
                                 Haptics.press()
@@ -398,34 +410,15 @@ struct GalleryView: View {
                 .padding(.vertical, 6)
                 .background(.bar)
                 .animation(Motion.standard, value: restore.showsBanner)
-            } else if filter == nil && backup.isRunning {
-                Button {
-                    app.selectedTab = .backup
-                } label: {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.mini)
-                        Text(backupPillText)
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(.regularMaterial, in: Capsule())
-                    .shadow(color: .black.opacity(0.18), radius: 4, y: 1)
+            } else if filter == nil {
+                VStack(spacing: 4) {
+                    GallerySavePill()
+                    GalleryBackupPill { app.selectedTab = .backup }
                 }
-                .buttonStyle(.plain)
-                .padding(.top, 4)
-                .padding(.bottom, 6)
-                .transition(.move(edge: .top).combined(with: .opacity))
-                .animation(Motion.standard, value: backup.isRunning)
-                .accessibilityLabel(backupPillText)
-                .accessibilityHint("Opens the Backup tab")
+            } else {
+                GallerySavePill()
             }
         }
-    }
-
-    private var backupPillText: String {
-        guard backup.total > 0 else { return "Backing up…" }
-        return "Backing up · \(backup.done.formatted()) of \(backup.total.formatted())"
     }
 
     private var albumHeader: AnyView? {
@@ -473,7 +466,7 @@ struct GalleryView: View {
     private func performRefresh() async {
         PhotoAvailability.recheckIfNeeded(force: true)
         if app.onboardingComplete {
-            await TrashSync.shared.onOpen(force: true)
+            await TrashSync.shared.onOpen(force: true, backgroundHousekeeping: true)
         }
         await model.reload()
     }
@@ -637,7 +630,7 @@ struct GalleryView: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 22)
                             .frame(height: 50)
-                            .background(Color.accentColor, in: Capsule())
+                            .background(DS.ColorToken.brandFill, in: Capsule())
                             .contentShape(Capsule())
                     }
                     .accessibilityLabel("Back up \(notBackedUp.count) to \(StorageWords.current.yourLibrary)")
@@ -738,8 +731,9 @@ struct GalleryView: View {
                 }
                 if !downloadable.isEmpty {
                     Button {
-                        busyTask?.cancel()
-                        busyTask = Task { await download(downloadable) }
+                        let items = downloadable.compactMap(\.item)
+                        endSelecting()
+                        CloudSaveActivity.shared.start(items: items)
                     } label: {
                         Label("Save \(downloadable.count.formatted()) to iPhone", systemImage: "square.and.arrow.down")
                     }
@@ -748,8 +742,14 @@ struct GalleryView: View {
                     Button { Task { await setFavorite(chosen, !allFavorite) } } label: {
                         Label(allFavorite ? "Unfavorite" : "Favorite", systemImage: allFavorite ? "heart.slash" : "heart")
                     }
-                    if ProStore.offered {
-                        Button { pendingMoveToLocked = chosen } label: {
+                    if PlusStore.offered {
+                        Button {
+                            if !PlusStore.shared.isPlus {
+                                showPlusPaywall = true
+                            } else {
+                                pendingMoveToLocked = chosen
+                            }
+                        } label: {
                             Label("Move to Locked Folder", systemImage: "lock.fill")
                         }
                     }
@@ -764,14 +764,14 @@ struct GalleryView: View {
         .accessibilityLabel("More")
     }
 
-    @State private var showProPaywall = false
+    @State private var showPlusPaywall = false
     /// Google Photos: confirm, then device auth, then hide.
     @State private var pendingMoveToLocked: [GalleryEntry]?
     /// After lock: green (backed-up on phone) only — optional Free Up–safe delete from Photos.
     @State private var pendingRemoveFromPhone: [GalleryEntry]?
 
     private func moveToLocked(_ entries: [GalleryEntry]) async {
-        guard ProStore.shared.isPro else { showProPaywall = true; return }
+        guard PlusStore.shared.isPlus else { showPlusPaywall = true; return }
         // Locking backs the photos up first; with no storage that would queue them for a library that doesn't exist.
         guard AppModel.shared.storageReadyForBackup() else { return }
         pendingMoveToLocked = nil
@@ -935,47 +935,16 @@ struct GalleryView: View {
         return destURL
     }
 
-    private func download(_ entries: [GalleryEntry]) async {
-        busyMessage = "Saving 1 of \(entries.count)…"
-        defer { busyMessage = nil; busyTask = nil }
-        var saved = 0
-        var failures: [String] = []
-        for (i, entry) in entries.enumerated() {
-            if Task.isCancelled { break }
-            guard let item = entry.item else { continue }
-            busyMessage = "Saving \(i + 1) of \(entries.count)…"
-            do {
-                try await GalleryActions.saveToPhotos(item)
-                saved += 1
-            } catch is CancellationError {
-                break
-            } catch {
-                failures.append(error.localizedDescription)
-            }
-        }
-        selecting = false
-        selection.removeAll()
-        if Task.isCancelled {
-            if saved > 0 { alert = GalleryAlert(title: "Stopped", message: "Saved \(saved) item(s) to your photo library before stopping.") }
-            return
-        }
-        if failures.isEmpty {
-            Haptics.success()
-            alert = GalleryAlert(title: "Saved", message: "\(saved) item(s) saved to your photo library.")
-        } else {
-            Haptics.error()
-            alert = GalleryAlert(title: "Saved \(saved), \(failures.count) failed", message: failures.first ?? "")
-        }
-    }
-
     private func backUp(_ chosen: [GalleryEntry]) {
         guard AppModel.shared.storageReadyForBackup() else { return }
         let ids = chosen.compactMap { $0.asset?.localIdentifier }
+        guard !ids.isEmpty else { return }
+        // Dismiss selection immediately so large "Select All" taps can't be double-tapped while queueing runs.
+        Haptics.success()
+        selecting = false
+        selection.removeAll()
         Task {
             let n = await Task.detached { AppEnvironment.shared.engine.enqueue(localIdentifiers: ids) }.value
-            Haptics.success()
-            selecting = false
-            selection.removeAll()
             ContinuedBackup.start()
             alert = GalleryAlert(title: "Backing up \(n) item\(n == 1 ? "" : "s")", message: "Progress is on the Backup tab.")
         }
@@ -1268,6 +1237,163 @@ private struct LibrarySkeleton: View {
         }
         .accessibilityElement()
         .accessibilityLabel("Loading your library")
+    }
+}
+
+/// Non-blocking background manager for "Save N to iPhone" so saving cloud items never freezes the Photos grid
+/// and continues cleanly even while the user scrolls, opens photos, or switches tabs.
+@MainActor
+private final class CloudSaveActivity: ObservableObject {
+    static let shared = CloudSaveActivity()
+
+    @Published private(set) var isSaving = false
+    @Published private(set) var current = 0
+    @Published private(set) var total = 0
+    private var task: Task<Void, Never>?
+
+    func start(items: [MediaItem]) {
+        guard !items.isEmpty else { return }
+        task?.cancel()
+        isSaving = true
+        current = 1
+        total = items.count
+        task = Task { [weak self] in
+            var saved = 0
+            var firstError: String?
+            var failed = 0
+            for (index, item) in items.enumerated() {
+                if Task.isCancelled { break }
+                await MainActor.run {
+                    self?.current = index + 1
+                }
+                do {
+                    try await GalleryActions.saveToPhotos(item)
+                    saved += 1
+                } catch is CancellationError {
+                    break
+                } catch {
+                    failed += 1
+                    if firstError == nil { firstError = error.localizedDescription }
+                }
+            }
+            let cancelled = Task.isCancelled
+            await MainActor.run {
+                self?.isSaving = false
+                self?.current = 0
+                self?.total = 0
+                self?.task = nil
+                if cancelled {
+                    if saved > 0 {
+                        ToastCenter.shared.show(.info, "Saved \(saved) to Photos before stopping")
+                    }
+                } else if failed == 0 {
+                    Haptics.success()
+                    ToastCenter.shared.show(.success, "Saved \(saved) \(saved == 1 ? "item" : "items") to Photos")
+                } else if saved > 0 {
+                    Haptics.error()
+                    ToastCenter.shared.show(.failure, "Saved \(saved), \(failed) failed")
+                } else {
+                    Haptics.error()
+                    ToastCenter.shared.show(.failure, firstError ?? "Couldn't save to Photos")
+                }
+            }
+        }
+    }
+
+    func cancel() {
+        task?.cancel()
+    }
+}
+
+/// Non-blocking top status capsule shown while saving selected cloud items to this iPhone.
+private struct GallerySavePill: View {
+    @ObservedObject private var save = CloudSaveActivity.shared
+
+    var body: some View {
+        Group {
+            if save.isSaving && save.total > 0 {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.mini)
+                    Text("Saving \(save.current.formatted()) of \(save.total.formatted()) to iPhone")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .contentTransition(.numericText())
+                    Button {
+                        Haptics.selection()
+                        save.cancel()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Cancel saving to iPhone")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.regularMaterial, in: Capsule())
+                .shadow(color: .black.opacity(0.18), radius: 4, y: 1)
+                .padding(.top, 4)
+                .padding(.bottom, 2)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(Motion.standard, value: save.isSaving)
+    }
+}
+
+/// Isolated backup status capsule so high-frequency `BackupActivity` progress ticks (`lanes`, bytes sent)
+/// never re-evaluate `GalleryView.body` or `NativePhotoGrid.updateUIView` on a large library.
+private struct GalleryBackupPill: View {
+    @ObservedObject private var backup = BackupActivity.shared
+    @ObservedObject private var multiCopy = MultiCopyService.shared
+    let onTap: () -> Void
+
+    private var isVisible: Bool {
+        backup.isRunning || (PlusStore.offered && PlusReleaseFlags.multiCopy && multiCopy.isRepairing)
+    }
+
+    private var pillText: String {
+        if backup.isRunning {
+            guard backup.total > 0 else { return "Backing up…" }
+            let base = "Backing up · \(backup.done.formatted()) of \(backup.total.formatted())"
+            if PlusStore.offered && PlusReleaseFlags.multiCopy && multiCopy.isRepairing {
+                return "\(base) + copying"
+            }
+            if let eta = backup.shortOverallTimeLeft { return "\(base) · \(eta)" }
+            return base
+        }
+        let target = multiCopy.secondaryProviderName
+        if multiCopy.displayTotal > 0 {
+            let base = "Copying to \(target) · \(multiCopy.displayDone.formatted()) of \(multiCopy.displayTotal.formatted())"
+            if let eta = multiCopy.shortOverallTimeLeft { return "\(base) · \(eta)" }
+            return base
+        }
+        return "Copying to \(target)…"
+    }
+
+    var body: some View {
+        Group {
+            if isVisible {
+                Button(action: onTap) {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text(pillText)
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.regularMaterial, in: Capsule())
+                    .shadow(color: .black.opacity(0.18), radius: 4, y: 1)
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 4)
+                .padding(.bottom, 6)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .accessibilityLabel(pillText)
+                .accessibilityHint("Opens the Backup tab")
+            }
+        }
+        .animation(Motion.standard, value: isVisible)
     }
 }
 

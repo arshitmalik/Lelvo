@@ -68,6 +68,7 @@ public final class LibraryStore: @unchecked Sendable {
         """)
         try migrate()
         try normalizeItemIds()
+        _ = try? deduplicateQueuedItems()
         // Keep SQLite's query-planner statistics fresh for `idx_items_date` and lookup indexes; a fast no-op
         // whenever statistics are already current.
         try? exec("PRAGMA optimize;")
@@ -133,6 +134,20 @@ public final class LibraryStore: @unchecked Sendable {
         """
         CREATE TABLE IF NOT EXISTS thumbhashes (item_id TEXT PRIMARY KEY, hash BLOB NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_items_status_date ON items(status, creation_date DESC);
+        """,
+        // 10 → 11: local-only on-device ML embeddings (Step 6 semantic search & Step 10 people/pets).
+        // Keyed by (key, model_id) with dims so newer models can be swapped in without schema migrations
+        // or mixing incompatible vector spaces. Never synced to Telegram; Locked Folder items are never stored.
+        """
+        CREATE TABLE IF NOT EXISTS search_embeddings (
+            key TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            dims INTEGER NOT NULL,
+            stamp TEXT NOT NULL,
+            vector BLOB NOT NULL,
+            PRIMARY KEY (key, model_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_search_embeddings_model ON search_embeddings(model_id);
         """,
     ]
 
@@ -203,8 +218,13 @@ public final class LibraryStore: @unchecked Sendable {
     /// source of truth, so a rescan restores everything). Falls back to memory only if the disk is unusable.
     public static func openOrFallback(url: URL) -> LibraryStore {
         if let store = try? LibraryStore(url: url) { return store }
+        let fm = FileManager.default
         let aside = url.appendingPathExtension("corrupt-\(Int(Date().timeIntervalSince1970))")
-        try? FileManager.default.moveItem(at: url, to: aside)
+        try? fm.moveItem(at: url, to: aside)
+        for ext in ["-wal", "-shm"] {
+            let sidecar = URL(fileURLWithPath: url.path + ext)
+            if fm.fileExists(atPath: sidecar.path) { try? fm.removeItem(at: sidecar) }
+        }
         if let store = try? LibraryStore(url: url) { return store }
         if let store = try? LibraryStore(url: nil) { return store }
         fatalError("SQLite is unavailable")
@@ -583,30 +603,101 @@ public final class LibraryStore: @unchecked Sendable {
     }
 
     public func delete(id: String) throws {
-        try withStatement("DELETE FROM items WHERE id = ?;", bind: { bindText($0, 1, id) }) { _ = sqlite3_step($0) }
-        try withStatement("DELETE FROM aliases WHERE item_id = ?;", bind: { bindText($0, 1, id) }) { _ = sqlite3_step($0) }
-        try withStatement("DELETE FROM thumbhashes WHERE item_id = ?;", bind: { bindText($0, 1, id) }) { _ = sqlite3_step($0) }
+        try inWriteTransaction {
+            try deleteLocked(id: id)
+        }
         notifyChanged(ids: [id])
+    }
+
+    private func deleteLocked(id: String) throws {
+        for sql in ["DELETE FROM items WHERE id = ?;",
+                    "DELETE FROM aliases WHERE item_id = ?;",
+                    "DELETE FROM thumbhashes WHERE item_id = ?;"] {
+            try withStatement(sql, bind: { bindText($0, 1, id) }) { s in
+                guard sqlite3_step(s) == SQLITE_DONE else { throw StoreError.sqlite(String(cString: sqlite3_errmsg(db))) }
+            }
+        }
     }
 
     /// Deletes the item only if it is still queued. For cleanup that works from an earlier read: an upload may have
     /// started since, and its row must stay. Returns whether a row was deleted.
     @discardableResult
     public func deleteIfQueued(id: String) throws -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        let deleted = try withStatement("DELETE FROM items WHERE id = ? AND status = ?;", bind: {
-            bindText($0, 1, id)
-            bindText($0, 2, ItemStatus.queued.rawValue)
-        }) { _ = sqlite3_step($0); return sqlite3_changes(db) > 0 }
-        guard deleted else { return false }
-        try withStatement("DELETE FROM aliases WHERE item_id = ?;", bind: { bindText($0, 1, id) }) { _ = sqlite3_step($0) }
-        notifyChanged(ids: [id])
-        return true
+        var deleted = false
+        try inWriteTransaction {
+            deleted = try withStatement("DELETE FROM items WHERE id = ? AND status = ?;", bind: {
+                bindText($0, 1, id)
+                bindText($0, 2, ItemStatus.queued.rawValue)
+            }) { s in
+                guard sqlite3_step(s) == SQLITE_DONE else { throw StoreError.sqlite(String(cString: sqlite3_errmsg(db))) }
+                return sqlite3_changes(db) > 0
+            }
+            guard deleted else { return }
+            for sql in ["DELETE FROM aliases WHERE item_id = ?;",
+                        "DELETE FROM thumbhashes WHERE item_id = ?;"] {
+                try withStatement(sql, bind: { bindText($0, 1, id) }) { s in
+                    guard sqlite3_step(s) == SQLITE_DONE else { throw StoreError.sqlite(String(cString: sqlite3_errmsg(db))) }
+                }
+            }
+        }
+        if deleted { notifyChanged(ids: [id]) }
+        return deleted
+    }
+
+    /// Removes duplicate `queued` rows that share a `local_id` (e.g. from concurrent manual enqueues). Keeps any
+    /// row with cloud parts, prefers `chosen == true` or a stored hash, and drops stray unstarted `queued` rows
+    /// whose `local_id` is already `backedUp` or `uploading`. Returns how many duplicate rows were removed.
+    @discardableResult
+    public func deduplicateQueuedItems() throws -> Int {
+        let duplicateLocalIds: [String] = try withReadStatement("""
+            SELECT DISTINCT q.local_id
+            FROM items q
+            WHERE q.status = 'queued' AND q.local_id IS NOT NULL
+              AND EXISTS (SELECT 1 FROM items o WHERE o.local_id = q.local_id AND o.id != q.id);
+            """) { s in
+            var out: [String] = []
+            while sqlite3_step(s) == SQLITE_ROW {
+                if let c = sqlite3_column_text(s, 0) { out.append(String(cString: c)) }
+            }
+            return out
+        }
+        guard !duplicateLocalIds.isEmpty else { return 0 }
+
+        var deletedIds = Set<String>()
+        try inWriteTransaction {
+            for localId in duplicateLocalIds {
+                let rows = try withStatement("SELECT json FROM items WHERE local_id = ?;", bind: { bindText($0, 1, localId) }, readItems)
+                let queued = rows.filter { $0.status == .queued }
+                guard !queued.isEmpty else { continue }
+                let hasActiveOrBackedUp = rows.contains { $0.status == .backedUp || $0.status == .uploading }
+                let toDelete: [MediaItem]
+                if hasActiveOrBackedUp {
+                    toDelete = queued.filter { !$0.hasCloudParts && !$0.isImportInFlight }
+                } else if queued.count > 1 {
+                    let keep = queued.min { a, b in
+                        if a.hasCloudParts != b.hasCloudParts { return a.hasCloudParts }
+                        if (a.chosen == true) != (b.chosen == true) { return a.chosen == true }
+                        if a.sha256.isEmpty != b.sha256.isEmpty { return !a.sha256.isEmpty }
+                        return a.id < b.id
+                    }
+                    toDelete = queued.filter { $0.id != keep?.id && !$0.hasCloudParts && !$0.isImportInFlight }
+                } else {
+                    toDelete = []
+                }
+                for item in toDelete {
+                    try deleteLocked(id: item.id)
+                    deletedIds.insert(item.id)
+                }
+            }
+        }
+        if !deletedIds.isEmpty { notifyChanged(ids: deletedIds) }
+        return deletedIds.count
     }
 
     public func deleteAll() throws {
-        lock.lock(); defer { lock.unlock() }
-        try exec("DELETE FROM items; DELETE FROM meta; DELETE FROM aliases; DELETE FROM search; DELETE FROM trash_notes; DELETE FROM trash_outbox; DELETE FROM no_backup; DELETE FROM meta_notes; DELETE FROM meta_outbox; DELETE FROM photos_favorite; DELETE FROM import_sources; DELETE FROM import_items; DELETE FROM ignored_assets; DELETE FROM thumbhashes;")
+        try inWriteTransaction {
+            try exec("DELETE FROM items; DELETE FROM meta; DELETE FROM aliases; DELETE FROM search; DELETE FROM trash_notes; DELETE FROM trash_outbox; DELETE FROM no_backup; DELETE FROM meta_notes; DELETE FROM meta_outbox; DELETE FROM photos_favorite; DELETE FROM import_sources; DELETE FROM import_items; DELETE FROM ignored_assets; DELETE FROM thumbhashes;")
+        }
         notifyChanged(ids: nil)
     }
 
@@ -919,10 +1010,23 @@ public final class LibraryStore: @unchecked Sendable {
 
     /// Remembers what Photos has now (nil forgets the item).
     public func setPhotosFavorites(_ values: [String: Bool?]) throws {
-        let set = values.compactMap { id, value in value.map { [id, $0 ? "1" : "0"] } }
-        let forget = values.filter { $0.value == nil }.map { [$0.key] }
-        try writeAll("INSERT OR REPLACE INTO photos_favorite (item_id, value) VALUES (?, ?);", rows: set)
-        try writeAll("DELETE FROM photos_favorite WHERE item_id = ?;", rows: forget)
+        guard !values.isEmpty else { return }
+        try inWriteTransaction {
+            for (id, value) in values {
+                if let value {
+                    try withStatement("INSERT OR REPLACE INTO photos_favorite (item_id, value) VALUES (?, ?);", bind: { s in
+                        bindText(s, 1, id)
+                        bindText(s, 2, value ? "1" : "0")
+                    }) { s in
+                        guard sqlite3_step(s) == SQLITE_DONE else { throw StoreError.sqlite(String(cString: sqlite3_errmsg(db))) }
+                    }
+                } else {
+                    try withStatement("DELETE FROM photos_favorite WHERE item_id = ?;", bind: { bindText($0, 1, id) }) { s in
+                        guard sqlite3_step(s) == SQLITE_DONE else { throw StoreError.sqlite(String(cString: sqlite3_errmsg(db))) }
+                    }
+                }
+            }
+        }
     }
 
     private static func offBackupKey(sha256: String, editHash: String?) -> String {
@@ -932,19 +1036,26 @@ public final class LibraryStore: @unchecked Sendable {
     /// Removes an item whose cloud copy is gone. A photo still on this device stays there, shows as on the phone only and
     /// isn't uploaded again by itself (nor is another copy of it). "Back up" on it undoes that.
     public func forgetDeletedItem(_ item: MediaItem) throws {
-        var keys = Set<String>()
-        if let id = item.localIdentifier { keys.insert("l:" + id) }
-        if !item.sha256.isEmpty { keys.insert(Self.offBackupKey(sha256: item.sha256, editHash: item.roleHashes?["e"])) }
-        let aliased: [String] = try withReadStatement("SELECT local_id FROM aliases WHERE item_id = ?;", bind: { bindText($0, 1, item.id) }) { s in
-            var ids: [String] = []
-            while sqlite3_step(s) == SQLITE_ROW {
-                if let c = sqlite3_column_text(s, 0) { ids.append(String(cString: c)) }
+        try inWriteTransaction {
+            var keys = Set<String>()
+            if let id = item.localIdentifier { keys.insert("l:" + id) }
+            if !item.sha256.isEmpty { keys.insert(Self.offBackupKey(sha256: item.sha256, editHash: item.roleHashes?["e"])) }
+            let aliased: [String] = try withStatement("SELECT local_id FROM aliases WHERE item_id = ?;", bind: { bindText($0, 1, item.id) }) { s in
+                var ids: [String] = []
+                while sqlite3_step(s) == SQLITE_ROW {
+                    if let c = sqlite3_column_text(s, 0) { ids.append(String(cString: c)) }
+                }
+                return ids
             }
-            return ids
+            keys.formUnion(aliased.map { "l:" + $0 })
+            for key in keys {
+                try withStatement("INSERT OR REPLACE INTO no_backup (key) VALUES (?);", bind: { bindText($0, 1, key) }) { s in
+                    guard sqlite3_step(s) == SQLITE_DONE else { throw StoreError.sqlite(String(cString: sqlite3_errmsg(db))) }
+                }
+            }
+            try deleteLocked(id: item.id)
         }
-        keys.formUnion(aliased.map { "l:" + $0 })
-        try writeAll("INSERT OR REPLACE INTO no_backup (key) VALUES (?);", rows: keys.map { [$0] })
-        try delete(id: item.id)
+        notifyChanged(ids: [item.id])
     }
 
     public func keepOffBackup(localIdentifier: String) throws {
@@ -1057,6 +1168,93 @@ public final class LibraryStore: @unchecked Sendable {
     public func deleteSearch(keys: some Collection<String>) throws {
         for key in keys {
             try withStatement("DELETE FROM search WHERE key = ?;", bind: { bindText($0, 1, key) }) { _ = sqlite3_step($0) }
+            try withStatement("DELETE FROM search_embeddings WHERE key = ?;", bind: { bindText($0, 1, key) }) { _ = sqlite3_step($0) }
+        }
+    }
+
+    // MARK: - On-device ML Embeddings (Model-Swappable, Local Only)
+
+    public struct StoredEmbedding: Equatable, Sendable {
+        public let key: String
+        public let modelId: String
+        public let dims: Int
+        public let stamp: String
+        public let vector: Data
+
+        public init(key: String, modelId: String, dims: Int, stamp: String, vector: Data) {
+            self.key = key
+            self.modelId = modelId
+            self.dims = dims
+            self.stamp = stamp
+            self.vector = vector
+        }
+    }
+
+    public func embeddingStamps(modelId: String) throws -> [String: String] {
+        try withReadStatement("SELECT key, stamp FROM search_embeddings WHERE model_id = ?;", bind: { bindText($0, 1, modelId) }) { s in
+            var out: [String: String] = [:]
+            while sqlite3_step(s) == SQLITE_ROW {
+                if let k = sqlite3_column_text(s, 0), let v = sqlite3_column_text(s, 1) {
+                    out[String(cString: k)] = String(cString: v)
+                }
+            }
+            return out
+        }
+    }
+
+    public func embeddings(modelId: String) throws -> [StoredEmbedding] {
+        try withReadStatement("SELECT key, dims, stamp, vector FROM search_embeddings WHERE model_id = ?;", bind: { bindText($0, 1, modelId) }) { s in
+            var out: [StoredEmbedding] = []
+            while sqlite3_step(s) == SQLITE_ROW {
+                guard let k = sqlite3_column_text(s, 0),
+                      let st = sqlite3_column_text(s, 2),
+                      let blob = sqlite3_column_blob(s, 3) else { continue }
+                let dims = Int(sqlite3_column_int(s, 1))
+                let byteCount = Int(sqlite3_column_bytes(s, 3))
+                let data = Data(bytes: blob, count: byteCount)
+                out.append(StoredEmbedding(key: String(cString: k), modelId: modelId, dims: dims, stamp: String(cString: st), vector: data))
+            }
+            return out
+        }
+    }
+
+    public func setEmbedding(key: String, modelId: String, dims: Int, stamp: String, vector: Data) throws {
+        try withStatement(
+            "INSERT OR REPLACE INTO search_embeddings (key, model_id, dims, stamp, vector) VALUES (?, ?, ?, ?, ?);",
+            bind: { s in
+                bindText(s, 1, key)
+                bindText(s, 2, modelId)
+                sqlite3_bind_int(s, 3, Int32(dims))
+                bindText(s, 4, stamp)
+                vector.withUnsafeBytes { raw in
+                    _ = sqlite3_bind_blob(s, 5, raw.baseAddress, Int32(vector.count), SQLITE_TRANSIENT)
+                }
+            }
+        ) { s in
+            guard sqlite3_step(s) == SQLITE_DONE else { throw StoreError.sqlite(String(cString: sqlite3_errmsg(db))) }
+        }
+    }
+
+    public func deleteEmbeddings(keys: some Collection<String>) throws {
+        for key in keys {
+            try withStatement("DELETE FROM search_embeddings WHERE key = ?;", bind: { bindText($0, 1, key) }) { _ = sqlite3_step($0) }
+        }
+    }
+
+    public func deleteEmbeddings(modelId: String) throws {
+        try withStatement("DELETE FROM search_embeddings WHERE model_id = ?;", bind: { bindText($0, 1, modelId) }) { _ = sqlite3_step($0) }
+    }
+
+    public func pruneEmbeddings(keepingModelIds active: Set<String>) throws {
+        let existing = try withReadStatement("SELECT DISTINCT model_id FROM search_embeddings;") { s -> [String] in
+            var ids: [String] = []
+            while sqlite3_step(s) == SQLITE_ROW {
+                if let m = sqlite3_column_text(s, 0) { ids.append(String(cString: m)) }
+            }
+            return ids
+        }
+        for id in existing where !active.contains(id) {
+            try deleteEmbeddings(modelId: id)
         }
     }
 

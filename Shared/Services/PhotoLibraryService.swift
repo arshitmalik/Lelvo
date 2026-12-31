@@ -245,21 +245,40 @@ final class PhotoLibraryService: @unchecked Sendable {
         PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil).firstObject
     }
 
-    /// Assets by local identifier, fetched in one go (missing ones are left out).
+    /// Assets by local identifier, fetched in bounded batches inside `autoreleasepool` so 25k-item lookups never
+    /// pin hundreds of megabytes of autoreleased Obj-C `PHAsset`s on Swift cooperative worker threads.
     func assets(localIdentifiers ids: [String]) -> [String: PHAsset] {
         guard !ids.isEmpty else { return [:] }
         var found: [String: PHAsset] = [:]
-        PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil).enumerateObjects { a, _, _ in found[a.localIdentifier] = a }
+        found.reserveCapacity(ids.count)
+        let batchSize = 2_000
+        for start in stride(from: 0, to: ids.count, by: batchSize) {
+            autoreleasepool {
+                let slice = Array(ids[start..<min(start + batchSize, ids.count)])
+                PHAsset.fetchAssets(withLocalIdentifiers: slice, options: nil).enumerateObjects { a, _, _ in
+                    found[a.localIdentifier] = a
+                }
+            }
+        }
         return found
     }
 
     func existingIdentifiers(_ ids: [String]) -> Set<String> {
         guard !ids.isEmpty else { return [] }
         // Hidden photos are still in Photos; without this PhotoKit omits them and Save All would duplicate them.
-        let options = PHFetchOptions()
-        options.includeHiddenAssets = true
         var found = Set<String>()
-        PHAsset.fetchAssets(withLocalIdentifiers: ids, options: options).enumerateObjects { a, _, _ in found.insert(a.localIdentifier) }
+        found.reserveCapacity(ids.count)
+        let batchSize = 2_000
+        for start in stride(from: 0, to: ids.count, by: batchSize) {
+            autoreleasepool {
+                let options = PHFetchOptions()
+                options.includeHiddenAssets = true
+                let slice = Array(ids[start..<min(start + batchSize, ids.count)])
+                PHAsset.fetchAssets(withLocalIdentifiers: slice, options: options).enumerateObjects { a, _, _ in
+                    found.insert(a.localIdentifier)
+                }
+            }
+        }
         return found
     }
 
@@ -458,9 +477,11 @@ final class PhotoLibraryService: @unchecked Sendable {
     /// `among`: only these assets (new and changed ones from Photos' change history) instead of the whole library.
     func backupCandidates(among ids: Set<String>? = nil) -> [PHAsset] {
         if let ids, ids.isEmpty { return [] }
-        let filter = Prefs.mediaFilter
+        return autoreleasepool {
+            let filter = Prefs.mediaFilter
         let since = Prefs.dateFrom
         let includeScreenshots = Prefs.includeScreenshots
+        let skipScreenRecordings = Prefs.skipScreenRecordings
         let mode = Prefs.albumMode
         let albumIds = Prefs.albumIds
 
@@ -481,7 +502,27 @@ final class PhotoLibraryService: @unchecked Sendable {
         }
 
         let included: Set<String>? = (mode == .include) ? albumMembers(albumIds) : nil
-        let excluded: Set<String> = (mode == .exclude) ? albumMembers(albumIds) : []
+        var excluded: Set<String> = (mode == .exclude) ? albumMembers(albumIds) : []
+        let isPlus = PlusStore.isPlusSnapshot
+        if isPlus && skipScreenRecordings {
+            // Query all smart albums: Screen Recordings is subtype 217 (.smartAlbumScreenRecordings), NOT .smartAlbumVideos.
+            let smartAlbums = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .any, options: nil)
+            smartAlbums.enumerateObjects { c, _, _ in
+                if c.assetCollectionSubtype.rawValue == 217 || SelectiveBackupRules.isScreenRecordingFolder(c.localizedTitle) {
+                    PHAsset.fetchAssets(in: c, options: memberOptions).enumerateObjects { a, _, _ in excluded.insert(a.localIdentifier) }
+                }
+            }
+        }
+        if isPlus && Prefs.skipMessagingFolders {
+            let userAlbums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
+            let rules = Prefs.selectiveBackupRules
+            userAlbums.enumerateObjects { c, _, _ in
+                if let title = c.localizedTitle,
+                   rules.shouldSkip(isPlus: isPlus, isScreenshot: false, isScreenRecording: false, albumOrFolderNames: [title]) {
+                    PHAsset.fetchAssets(in: c, options: memberOptions).enumerateObjects { a, _, _ in excluded.insert(a.localIdentifier) }
+                }
+            }
+        }
 
         var out: [PHAsset] = []
         let source: PHFetchResult<PHAsset>
@@ -506,6 +547,7 @@ final class PhotoLibraryService: @unchecked Sendable {
             out.append(a)
         }
         return out
+        }
     }
 
     // MARK: - Change history
@@ -926,15 +968,21 @@ final class PhotoLibraryService: @unchecked Sendable {
     }
 
     static func compressedJPEG(_ image: PlatformImage, maxPixel: CGFloat, maxBytes: Int) -> Data? {
-        var side = maxPixel
-        while side >= 80 {
-            let scaled = image.scaledToFit(maxPixel: side)
-            for quality in stride(from: 0.75, through: 0.3, by: -0.15) {
-                if let data = scaled.jpegData(compressionQuality: quality), data.count <= maxBytes { return data }
+        autoreleasepool {
+            var side = maxPixel
+            while side >= 80 {
+                let result: Data? = autoreleasepool {
+                    let scaled = image.scaledToFit(maxPixel: side)
+                    for quality in stride(from: 0.75, through: 0.3, by: -0.15) {
+                        if let data = scaled.jpegData(compressionQuality: quality), data.count <= maxBytes { return data }
+                    }
+                    return nil
+                }
+                if let result { return result }
+                side *= 0.8
             }
-            side *= 0.8
+            return image.scaledToFit(maxPixel: 80).jpegData(compressionQuality: 0.3)
         }
-        return image.scaledToFit(maxPixel: 80).jpegData(compressionQuality: 0.3)
     }
 
     // MARK: - Changes

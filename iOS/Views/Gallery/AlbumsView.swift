@@ -338,6 +338,8 @@ final class CollectionsModel: ObservableObject {
 /// their first few with See All. Everything shown is counted once per library change, off the main thread, never while
 /// drawing; albums are read from Photos once, then again only when its library changes.
 struct AlbumsView: View {
+    @AppStorage(Prefs.Key.hideLockedFolderEntry) private var hideLockedFolderEntry = false
+    @ObservedObject private var plus = PlusStore.shared
     nonisolated static let userAlbumSymbol = "photo.on.rectangle"
     nonisolated static let folderSymbol = "folder"
     @EnvironmentObject private var app: AppModel
@@ -394,29 +396,26 @@ struct AlbumsView: View {
                     if !content.albums.isEmpty { albumsSection }
                     placesSection
                     if !content.media.isEmpty { mediaSection }
-                    if app.onboardingComplete || ProStore.offered || content.documents != nil || content.notInAlbum != nil {
+                    let showLocked = PlusStore.offered && app.onboardingComplete && !hideLockedFolderEntry
+                    if showLocked || content.documents != nil || content.notInAlbum != nil || app.onboardingComplete {
                         groupedSection("Utilities") {
-                            if ProStore.offered {
-                                if app.onboardingComplete {
-                                    linkRow("Locked Folder", symbol: "lock.fill", pro: true) {
-                                        LockedFolderView()
-                                    }
-                                    Divider().padding(.leading, 52)
+                            if showLocked {
+                                linkRow("Locked Folder", symbol: "lock.fill", plus: !plus.isPlus) {
+                                    LockedFolderView()
                                 }
-                                linkRow("Smart Cleanup", symbol: "wand.and.stars", pro: true) { DuplicatesView() }
                             }
                             if let notInAlbum = content.notInAlbum {
-                                if ProStore.offered { Divider().padding(.leading, 52) }
+                                if showLocked { Divider().padding(.leading, 52) }
                                 linkRow(notInAlbum.filter.title, symbol: notInAlbum.symbol, count: notInAlbum.count) {
                                     GalleryView(filter: notInAlbum.filter, embedInNavigation: false)
                                 }
                             }
                             if let docs = content.documents {
-                                if ProStore.offered || content.notInAlbum != nil { Divider().padding(.leading, 52) }
+                                if showLocked || content.notInAlbum != nil { Divider().padding(.leading, 52) }
                                 linkRow(docs.filter.title, symbol: docs.symbol, count: docs.count) { GalleryView(filter: docs.filter, embedInNavigation: false) }
                             }
                             if app.onboardingComplete {
-                                if ProStore.offered || content.notInAlbum != nil || content.documents != nil { Divider().padding(.leading, 52) }
+                                if showLocked || content.notInAlbum != nil || content.documents != nil { Divider().padding(.leading, 52) }
                                 linkRow("Largest files", symbol: "internaldrive") { LargestFilesView() }
                                 Divider().padding(.leading, 52)
                                 linkRow("Recently Deleted", symbol: "trash", count: content.trashed) { RecentlyDeletedView() }
@@ -658,13 +657,13 @@ struct AlbumsView: View {
         }
     }
 
-    private func linkRow<Destination: View>(_ title: String, symbol: String, count: Int? = nil, pro: Bool = false,
+    private func linkRow<Destination: View>(_ title: String, symbol: String, count: Int? = nil, plus: Bool = false,
                                             @ViewBuilder destination: @escaping () -> Destination) -> some View {
         NavigationLink(destination: destination) {
             HStack(spacing: 12) {
                 Image(systemName: symbol).font(.body).foregroundStyle(.tint).frame(width: 24)
                 Text(title).foregroundStyle(.primary).lineLimit(1)
-                if pro { ProBadge() }
+                if plus { PlusBadge() }
                 Spacer(minLength: 8)
                 if let count {
                     Text(count.formatted())
@@ -680,7 +679,7 @@ struct AlbumsView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(count.map { "\(title)\(pro ? ", Pro" : ""), \($0) \($0 == 1 ? "item" : "items")" } ?? "\(title)\(pro ? ", Pro" : "")")
+        .accessibilityLabel(count.map { "\(title)\(plus ? ", Plus" : ""), \($0) \($0 == 1 ? "item" : "items")" } ?? "\(title)\(plus ? ", Plus" : "")")
     }
 }
 

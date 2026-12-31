@@ -4,22 +4,35 @@ import LelvoCore
 /// Search in the sidebar, like Photos for Mac: suggestions under an empty field, matching photos as a grid while typing.
 struct MacSearchView: View {
     @EnvironmentObject private var search: SearchModel
-    @ObservedObject private var pro = ProStore.shared
-    @State private var showProPaywall = false
+    @ObservedObject private var plus = PlusStore.shared
+    @State private var showPlusPaywall = false
 
     var body: some View {
         Group {
             if !search.isSearching {
                 MacSearchSuggestions(search: search)
-            } else if search.needsProForQuery {
-                ContentUnavailableView {
-                    Label("Smart Search", systemImage: "sparkle.magnifyingglass")
-                } description: {
-                    Text("“\(search.query)” matches text or things in your photos. That needs Lelvo Pro. Places and dates stay free.")
-                } actions: {
-                    Button("Unlock Smart Search") { showProPaywall = true }
+            } else if search.needsPlusForQuery {
+                VStack(spacing: DS.Spacing.md) {
+                    Image(systemName: "sparkle.magnifyingglass")
+                        .font(.title.weight(.semibold))
+                        .foregroundStyle(DS.ColorToken.brand)
+                        .frame(width: 56, height: 56)
+                        .background(DS.ColorToken.brandSoft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    HStack(spacing: 6) {
+                        Text("Smart Search")
+                            .font(.title3.weight(.bold))
+                        PlusBadge()
+                    }
+                    Text("“\(search.query)” matches text or scenes in your photos. Places, dates, and albums stay free.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 340)
+                    Button("Unlock Smart Search") { showPlusPaywall = true }
                         .buttonStyle(.borderedProminent)
                 }
+                .padding(DS.Spacing.xl)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if !search.results.isEmpty {
                 VStack(spacing: 0) {
                     if !search.matches.isEmpty {
@@ -40,18 +53,18 @@ struct MacSearchView: View {
                 Color.clear
             } else {
                 EmptyStateView(systemImage: "magnifyingglass", title: "No Results",
-                               message: ProStore.offered
+                               message: (PlusStore.offered && PlusReleaseFlags.smartSearch)
                                    ? "Try a place, a month or year, or something in the photo."
-                                   : "Try a place, a month or year, or a kind of photo.")
+                                   : "Try a place, a month or year, or a media type.")
             }
         }
         .navigationTitle("Search")
         .searchable(text: $search.query, placement: .toolbar,
-                    prompt: pro.isPro ? "Places, dates, things, text" : "Places, dates, kinds")
+                    prompt: plus.isPlus ? "Places, dates, things, text" : "Places, dates, media types")
         .onChange(of: search.query) { _, _ in search.run() }
-        .onChange(of: pro.isPro) { _, _ in search.run() }
+        .onChange(of: plus.isPlus) { _, _ in search.run() }
         .onSubmit(of: .search) { search.submit() }
         .onAppear { search.load() }
-        .sheet(isPresented: $showProPaywall) { ProPaywallView() }
+        .sheet(isPresented: $showPlusPaywall) { PlusPaywallView(context: .smartSearch) }
     }
 }

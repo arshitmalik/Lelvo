@@ -7,6 +7,7 @@ struct MacBackupView: View {
     @EnvironmentObject private var activity: BackupActivity
     @EnvironmentObject private var navigation: MacNavigation
     @EnvironmentObject private var index: MacLibraryIndex
+    @ObservedObject private var plus = PlusStore.shared
     @StateObject private var stats = BackupStatsModel()
     @AppStorage(Prefs.Key.wifiOnly) private var wifiOnly = true
     @AppStorage(Prefs.Key.chargingOnly) private var chargingOnly = false
@@ -28,6 +29,10 @@ struct MacBackupView: View {
                 }
 
                 librarySection
+
+                if PlusStore.offered && PlusReleaseFlags.multiCopy {
+                    MultiCopyDestinationsCard(backedUpCount: stats.backedUp)
+                }
 
                 HStack(alignment: .top, spacing: DS.Spacing.lg) {
                     rulesColumn
@@ -200,7 +205,14 @@ struct MacBackupView: View {
             HStack(spacing: DS.Spacing.xs) {
                 switch cause {
                 case .sessionEnded:
-                    Button(label) { if AppEnvironment.shared.usesTelegram { AppModel.shared.reset(keepingChoices: true) } else { GoogleReconnect.start() } }
+                    Button(label) {
+                        switch AppEnvironment.shared.library.location?.kind {
+                        case .drive: GoogleReconnect.start()
+                        case .dropbox: DropboxReconnect.start()
+                        case .onedrive: OneDriveReconnect.start()
+                        default: AppModel.shared.reset(keepingChoices: true)
+                        }
+                    }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
                 case .channelUnavailable:
@@ -387,7 +399,20 @@ struct MacBackupView: View {
             SurfaceCard(padding: 0, radius: DS.Radius.lg) {
                 VStack(spacing: 0) {
                     NavigationLink { FreeUpSpaceView() } label: {
-                        toolRow("Free Up Space", symbol: "internaldrive", tint: DS.ColorToken.brand)
+                        HStack(spacing: DS.Spacing.sm) {
+                            symbolBadge("internaldrive", tint: DS.ColorToken.brand)
+                            Text("Free Up Space")
+                                .font(.callout)
+                                .foregroundStyle(.primary)
+                            if PlusStore.offered && PlusReleaseFlags.freeUpSpace && !plus.isPlus { PlusBadge() }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, DS.Spacing.md)
+                        .padding(.vertical, 10)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
 
@@ -405,10 +430,23 @@ struct MacBackupView: View {
                     }
                     .buttonStyle(.plain)
 
-                    if ProStore.offered {
+                    if PlusStore.offered && PlusReleaseFlags.smartCleanup {
                         Divider().padding(.leading, DS.Spacing.md)
                         NavigationLink { DuplicatesView() } label: {
-                            toolRow("Smart Cleanup", symbol: "wand.and.stars", tint: .purple)
+                            HStack(spacing: DS.Spacing.sm) {
+                                symbolBadge("wand.and.stars", tint: DS.ColorToken.brand)
+                                Text("Smart Cleanup")
+                                    .font(.callout)
+                                    .foregroundStyle(.primary)
+                                if !plus.isPlus { PlusBadge() }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, DS.Spacing.md)
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }

@@ -9,7 +9,7 @@ struct MacSettingsView: View {
     @State private var selectedTab: SettingsTab = .general
 
     enum SettingsTab: Hashable {
-        case general, backup, libraries, storage, diagnostics
+        case general, plus, backup, libraries, storage, diagnostics
     }
 
     var body: some View {
@@ -17,6 +17,12 @@ struct MacSettingsView: View {
             MacGeneralSettings()
                 .tabItem { Label("General", systemImage: "gearshape") }
                 .tag(SettingsTab.general)
+
+            if PlusStore.offered {
+                PlusPaywallView(isModal: false)
+                    .tabItem { Label("Plus", systemImage: "sparkles") }
+                    .tag(SettingsTab.plus)
+            }
 
             MacBackupSettingsTab()
                 .tabItem { Label("Backup", systemImage: "icloud.and.arrow.up") }
@@ -34,7 +40,8 @@ struct MacSettingsView: View {
                 .tabItem { Label("Logs", systemImage: "doc.text.magnifyingglass") }
                 .tag(SettingsTab.diagnostics)
         }
-        .frame(width: 680, height: 540)
+        .tint(Color.brandAccent)
+        .frame(width: 700, height: 560)
     }
 }
 
@@ -51,7 +58,7 @@ private struct MacSubTabBar<Tab: Hashable & Identifiable>: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(maxWidth: 420)
+            .frame(maxWidth: 560)
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
             Divider()
@@ -68,7 +75,7 @@ private struct MacBackupSettingsTab: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if ProStore.offered {
+            if PlusStore.offered && PlusReleaseFlags.macSecondCopy {
                 MacSubTabBar(tabs: [(.options, "Backup"), (.secondCopy, "Second Copy")], selection: $subTab)
             }
             switch subTab {
@@ -83,8 +90,10 @@ private struct MacBackupSettingsTab: View {
 
 private struct MacLibrariesSettingsTab: View {
     @EnvironmentObject private var app: AppModel
+    @Environment(\.openWindow) private var openWindow
+    @ObservedObject private var shareLinks = ShareLinkService.shared
     private enum SubTab: String, Identifiable, Hashable {
-        case libraries, encryption, memories, locked
+        case libraries, encryption, memories, locked, shareLinks
         var id: String { rawValue }
     }
     @State private var subTab: SubTab = .libraries
@@ -98,8 +107,14 @@ private struct MacLibrariesSettingsTab: View {
             }
         }
         list.append((.memories, "Memories"))
-        if ProStore.offered {
+        if PlusStore.offered && PlusReleaseFlags.lockedFolder {
             list.append((.locked, "Locked Folder"))
+        }
+        if PlusStore.offered && PlusReleaseFlags.encryptedSharing {
+            let caps = StorageCapabilities.forKind(AppEnvironment.shared.library.location?.kind ?? .telegram)
+            if app.onboardingComplete && (caps.supportsPublicShareLinks || GoogleSignIn.isSignedIn || !shareLinks.activeLinks.isEmpty) {
+                list.append((.shareLinks, "Share Links"))
+            }
         }
         return list
     }
@@ -119,7 +134,13 @@ private struct MacLibrariesSettingsTab: View {
             case .memories:
                 MemoriesSettingsView()
             case .locked:
-                LockedFolderSettingsView().formStyle(.grouped)
+                LockedFolderSettingsView(onOpenLockedFolder: {
+                    MacNavigation.shared.selection = .locked
+                    openWindow(id: MacNavigation.mainWindowId)
+                    NSApp.activate(ignoringOtherApps: true)
+                }).formStyle(.grouped)
+            case .shareLinks:
+                ShareLinksView().formStyle(.grouped)
             }
         }
     }
@@ -128,7 +149,7 @@ private struct MacLibrariesSettingsTab: View {
 private struct MacStorageSettingsTab: View {
     @EnvironmentObject private var app: AppModel
     private enum SubTab: String, Identifiable, Hashable {
-        case cache, saveAll, export
+        case cache, insights, saveAll, export
         var id: String { rawValue }
     }
     @State private var subTab: SubTab = .cache
@@ -136,6 +157,9 @@ private struct MacStorageSettingsTab: View {
     private var availableTabs: [(tab: SubTab, title: String)] {
         var list: [(SubTab, String)] = [(.cache, "Cache")]
         if app.onboardingComplete {
+            if PlusStore.offered && PlusReleaseFlags.offlineTravelAndInsights {
+                list.append((.insights, "Insights"))
+            }
             list.append((.saveAll, "Save All to Photos"))
             list.append((.export, "Export"))
         }
@@ -152,6 +176,8 @@ private struct MacStorageSettingsTab: View {
             switch active {
             case .cache:
                 StorageSettingsView().formStyle(.grouped)
+            case .insights:
+                LibraryInsightsView()
             case .saveAll:
                 NavigationStack { SaveAllToPhotosView().formStyle(.grouped) }
             case .export:
@@ -352,6 +378,11 @@ private struct MacGeneralSettings: View {
     @State private var confirmReset = false
     @State private var confirmSwitch = false
     @State private var deleting = false
+    @State private var showS3Setup = false
+    @State private var showWebDAVSetup = false
+    @ObservedObject private var plus = PlusStore.shared
+    @ObservedObject private var s3 = S3ConnectionService.shared
+    @ObservedObject private var webdav = WebDAVConnectionService.shared
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openWindow) private var openWindow
     @State private var error: String?
@@ -376,13 +407,18 @@ private struct MacGeneralSettings: View {
         Form {
             if !app.onboardingComplete {
                 Section {
-                    LabeledContent("Storage", value: "Not connected")
-                    Button(OnboardingCopy.current.backupCardButton) {
-                        dismiss()
-                        openWindow(id: MacNavigation.mainWindowId)
-                        app.showStorageChooser = true
+                    LabeledContent("Storage") {
+                        HStack(spacing: 12) {
+                            Text("Not connected")
+                                .foregroundStyle(.secondary)
+                            Button(OnboardingCopy.current.backupCardButton) {
+                                dismiss()
+                                openWindow(id: MacNavigation.mainWindowId)
+                                app.showStorageChooser = true
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
                 } header: { Text("Backup") } footer: { Text(OnboardingCopy.current.noStorageBackupBody) }
             } else {
                 Section(StorageWords.current.name) {
@@ -486,6 +522,28 @@ private struct MacGeneralSettings: View {
                 }
             }
             if app.onboardingComplete {
+                if PlusStore.offered && (s3.isConfigured || webdav.isConfigured || plus.isPlus) {
+                    Section("Custom Storage") {
+                        if PlusReleaseFlags.s3Storage {
+                            LabeledContent("Cloud Storage (S3)") {
+                                HStack(spacing: 10) {
+                                    Text(s3.savedConfig?.bucket ?? "Not configured")
+                                        .foregroundStyle(.secondary)
+                                    Button(s3.isConfigured ? "Manage…" : "Set up…") { showS3Setup = true }
+                                }
+                            }
+                        }
+                        if PlusReleaseFlags.webdavStorage {
+                            LabeledContent("Personal Server (WebDAV)") {
+                                HStack(spacing: 10) {
+                                    Text(webdav.savedConfig?.displayHost ?? "Not configured")
+                                        .foregroundStyle(.secondary)
+                                    Button(webdav.isConfigured ? "Manage…" : "Set up…") { showWebDAVSetup = true }
+                                }
+                            }
+                        }
+                    }
+                }
                 Section("Account") {
                     if OnboardingCopy.current.kinds.count > 1 {
                         Button("Change Storage…") { confirmSwitch = true }
@@ -532,6 +590,12 @@ private struct MacGeneralSettings: View {
                 leave(chooseStorage: chooseStorage)
             }
             .frame(minWidth: 460, minHeight: 420)
+        }
+        .sheet(isPresented: $showS3Setup) {
+            S3SetupView()
+        }
+        .sheet(isPresented: $showWebDAVSetup) {
+            WebDAVSetupView()
         }
     }
 
@@ -699,8 +763,24 @@ final class MacUpdateChecker: ObservableObject {
 
     private static let dismissedKey = "dismissedMacUpdateVersion"
     private static let lastCheckKey = "lastMacUpdateCheck"
+    private static let developerTeamId = "47PTVGK8BJ"
+    private static let allowedDownloadHosts: Set<String> = [
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com"
+    ]
     private static let releaseEndpoint = URL(string: "https://api.github.com/repos/shahil-kv/Lelvo/releases/latest")!
     private static let fallbackReleaseURL = URL(string: "https://github.com/shahil-kv/Lelvo/releases/latest")!
+
+    private static func validatedDownloadURL(_ url: URL?) -> URL? {
+        guard let url,
+              url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              allowedDownloadHosts.contains(host) else {
+            return nil
+        }
+        return url
+    }
 
     var currentVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
@@ -723,7 +803,8 @@ final class MacUpdateChecker: ObservableObject {
     }
 
     func openDownload() {
-        NSWorkspace.shared.open(available?.downloadURL ?? Self.fallbackReleaseURL)
+        let target = Self.validatedDownloadURL(available?.downloadURL) ?? Self.fallbackReleaseURL
+        NSWorkspace.shared.open(target)
     }
 
     func cancelInstall() {
@@ -738,7 +819,7 @@ final class MacUpdateChecker: ObservableObject {
     /// atomically after exit, and relaunches the updated app automatically.
     func installUpdate() {
         guard let update = available, !installPhase.isBusy else { return }
-        guard let zipURL = update.zipURL else {
+        guard let zipURL = Self.validatedDownloadURL(update.zipURL) else {
             openDownload()
             return
         }
@@ -774,13 +855,19 @@ final class MacUpdateChecker: ObservableObject {
 
                 self.installPhase = .verifying
                 let expectedBundleId = Bundle.main.bundleIdentifier ?? "app.lelvo.mac"
+                let currentVersion = self.currentVersion
+                #if DEBUG
                 let expectedTeamId = Self.signingTeamIdentifier(for: targetApp)
+                #else
+                let expectedTeamId = Self.signingTeamIdentifier(for: targetApp) ?? Self.developerTeamId
+                #endif
 
                 let extractedApp = try await Task.detached(priority: .userInitiated) {
                     try Self.extractAndVerify(zipFile: zipFile,
                                               staging: staging,
                                               expectedBundleId: expectedBundleId,
-                                              expectedTeamId: expectedTeamId)
+                                              expectedTeamId: expectedTeamId,
+                                              currentVersion: currentVersion)
                 }.value
                 try Task.checkCancellation()
 
@@ -807,6 +894,8 @@ final class MacUpdateChecker: ObservableObject {
         case appNotFound
         case signatureInvalid
         case teamMismatch
+        case notarizationFailed
+        case downgradeRejected
         case launchFailed
 
         var errorDescription: String? {
@@ -816,6 +905,8 @@ final class MacUpdateChecker: ObservableObject {
             case .appNotFound: return "The downloaded archive didn't contain Lelvo.app."
             case .signatureInvalid: return "The downloaded update failed Apple code signature verification."
             case .teamMismatch: return "The downloaded update wasn't signed by the same developer."
+            case .notarizationFailed: return "The downloaded update failed Apple notarization verification."
+            case .downgradeRejected: return "The downloaded update isn't newer than this version of Lelvo."
             case .launchFailed: return "Couldn't start the update installer."
             }
         }
@@ -823,7 +914,16 @@ final class MacUpdateChecker: ObservableObject {
 
     nonisolated private static func extractAndVerify(zipFile: URL, staging: URL,
                                                      expectedBundleId: String,
-                                                     expectedTeamId: String?) throws -> URL {
+                                                     expectedTeamId: String?,
+                                                     currentVersion: String) throws -> URL {
+        // Fail closed whenever the running app has no Developer ID team (e.g. local ad-hoc builds)
+        // so unsigned or mismatched bundles can never bypass signing verification.
+        guard let expectedTeamId, !expectedTeamId.isEmpty,
+              expectedTeamId.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
+              expectedBundleId.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") }) else {
+            throw UpdateInstallError.teamMismatch
+        }
+
         let extractDir = staging.appendingPathComponent("extracted", isDirectory: true)
         try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
 
@@ -838,22 +938,52 @@ final class MacUpdateChecker: ObservableObject {
         guard let appURL = contents.first(where: { $0.pathExtension == "app" }) else {
             throw UpdateInstallError.appNotFound
         }
-        guard Bundle(url: appURL)?.bundleIdentifier == expectedBundleId else {
+        guard let extractedBundle = Bundle(url: appURL),
+              extractedBundle.bundleIdentifier == expectedBundleId else {
             throw UpdateInstallError.signatureInvalid
+        }
+        guard let extractedVersion = extractedBundle.infoDictionary?["CFBundleShortVersionString"] as? String,
+              Self.isNewer(extractedVersion, than: currentVersion) else {
+            throw UpdateInstallError.downgradeRejected
         }
 
         let verify = Process()
         verify.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
         verify.arguments = ["--verify", "--deep", "--strict", appURL.path]
+        verify.standardOutput = FileHandle.nullDevice
+        verify.standardError = FileHandle.nullDevice
         try verify.run()
         verify.waitUntilExit()
         guard verify.terminationStatus == 0 else { throw UpdateInstallError.signatureInvalid }
 
-        if let expectedTeamId, !expectedTeamId.isEmpty {
-            guard signingTeamIdentifier(for: appURL) == expectedTeamId else {
-                throw UpdateInstallError.teamMismatch
-            }
+        // Require an explicit Developer ID certificate chain anchored to Apple and our Team ID.
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(appURL as CFURL, [], &staticCode) == errSecSuccess,
+              let code = staticCode else {
+            throw UpdateInstallError.signatureInvalid
         }
+        let requirementString = "anchor apple generic and identifier \"\(expectedBundleId)\" and certificate leaf[subject.OU] = \"\(expectedTeamId)\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]"
+        var requirement: SecRequirement?
+        guard SecRequirementCreateWithString(requirementString as CFString, [], &requirement) == errSecSuccess,
+              let req = requirement else {
+            throw UpdateInstallError.signatureInvalid
+        }
+        let validityFlags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate)
+        guard SecStaticCodeCheckValidity(code, validityFlags, req) == errSecSuccess,
+              signingTeamIdentifier(for: appURL) == expectedTeamId else {
+            throw UpdateInstallError.teamMismatch
+        }
+
+        // Verify Apple notarization via Gatekeeper before `apply-update.sh` clears com.apple.quarantine.
+        let spctl = Process()
+        spctl.executableURL = URL(fileURLWithPath: "/usr/sbin/spctl")
+        spctl.arguments = ["--assess", "--type", "execute", "--verbose=2", appURL.path]
+        spctl.standardOutput = FileHandle.nullDevice
+        spctl.standardError = FileHandle.nullDevice
+        try spctl.run()
+        spctl.waitUntilExit()
+        guard spctl.terminationStatus == 0 else { throw UpdateInstallError.notarizationFailed }
+
         return appURL
     }
 
@@ -955,10 +1085,10 @@ final class MacUpdateChecker: ObservableObject {
             UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastCheckKey)
             if Self.isNewer(latest, than: currentVersion) {
                 let zipURL = release.assets.first(where: { $0.name.lowercased().hasSuffix("-mac.zip") })
-                    .flatMap { URL(string: $0.browser_download_url) }
+                    .flatMap { Self.validatedDownloadURL(URL(string: $0.browser_download_url)) }
                 let dmgURL = release.assets.first(where: { $0.name.lowercased().hasSuffix(".dmg") })
-                    .flatMap { URL(string: $0.browser_download_url) }
-                let pageURL = URL(string: release.html_url) ?? Self.fallbackReleaseURL
+                    .flatMap { Self.validatedDownloadURL(URL(string: $0.browser_download_url)) }
+                let pageURL = Self.validatedDownloadURL(URL(string: release.html_url)) ?? Self.fallbackReleaseURL
                 available = AvailableUpdate(version: latest, zipURL: zipURL, downloadURL: dmgURL ?? pageURL)
                 statusText = nil
             } else {
@@ -980,7 +1110,7 @@ final class MacUpdateChecker: ObservableObject {
         let assets: [Asset]
     }
 
-    private static func isNewer(_ candidate: String, than current: String) -> Bool {
+    nonisolated private static func isNewer(_ candidate: String, than current: String) -> Bool {
         let a = candidate.split(separator: ".").map { Int($0.prefix(while: \.isNumber)) ?? 0 }
         let b = current.split(separator: ".").map { Int($0.prefix(while: \.isNumber)) ?? 0 }
         let count = max(a.count, b.count)

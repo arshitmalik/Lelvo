@@ -13,6 +13,11 @@ enum Prefs {
         static let photosOnMobile = "photosOnMobile"
         static let backupVideos = "backupVideos"
         static let includeScreenshots = "includeScreenshots"
+        static let skipScreenRecordings = "skipScreenRecordings"
+        static let skipMessagingFolders = "skipMessagingFolders"
+        static let quietHoursEnabled = "quietHoursEnabled"
+        static let quietHoursStartHour = "quietHoursStartHour"
+        static let quietHoursEndHour = "quietHoursEndHour"
         static let includeHidden = "includeHidden"
         static let albumMode = "albumMode"
         static let albumIds = "albumIds"
@@ -55,10 +60,14 @@ enum Prefs {
         static let howBackupWorksShown = "howBackupWorksShown"
         static let secondCopyBookmark = "secondCopyBookmark"
         static let secondCopyVolume = "secondCopyVolume"
-        /// Debug-only Pro unlock (also used from the paywall Toggle in DEBUG builds).
-        static let proDebugUnlocked = "proDebugUnlocked"
+        /// Debug-only Plus unlock (also used from the paywall Toggle in DEBUG builds).
+        static let plusDebugUnlocked = "plusDebugUnlocked"
         /// Locked folder auto-lock grace after backgrounding, in milliseconds (Ente-style). Default 5 seconds.
         static let lockedFolderAutoLockMs = "lockedFolderAutoLockMs"
+        /// Optional full-app biometric lock (Step 3 Plus feature).
+        static let appLockEnabled = "appLockEnabled"
+        /// Stealth mode: hide Locked Folder entry from Collections (still reachable via Settings → Locked Folder).
+        static let hideLockedFolderEntry = "hideLockedFolderEntry"
         /// Custom display order of album rows in Collections (local-only; row IDs).
         static let albumOrder = "albumOrder"
         /// Custom album cover photo per album title (local-only; normalized album title → item/entry id).
@@ -97,6 +106,11 @@ enum Prefs {
             Key.photosOnMobile: true,
             Key.backupVideos: true,
             Key.includeScreenshots: true,
+            Key.skipScreenRecordings: false,
+            Key.skipMessagingFolders: false,
+            Key.quietHoursEnabled: false,
+            Key.quietHoursStartHour: 23,
+            Key.quietHoursEndHour: 7,
             Key.includeHidden: false,
             Key.albumMode: AlbumMode.all.rawValue,
             Key.encryptionEnabled: false,
@@ -124,6 +138,21 @@ enum Prefs {
     static var photosOnMobile: Bool { defaults.bool(forKey: Key.photosOnMobile) }
     static var backupVideos: Bool { defaults.bool(forKey: Key.backupVideos) }
     static var includeScreenshots: Bool { defaults.bool(forKey: Key.includeScreenshots) }
+    static var skipScreenRecordings: Bool { defaults.bool(forKey: Key.skipScreenRecordings) }
+    static var skipMessagingFolders: Bool { defaults.bool(forKey: Key.skipMessagingFolders) }
+    static var quietHoursEnabled: Bool { defaults.bool(forKey: Key.quietHoursEnabled) }
+    static var quietHoursStartHour: Int { defaults.integer(forKey: Key.quietHoursStartHour) }
+    static var quietHoursEndHour: Int { defaults.integer(forKey: Key.quietHoursEndHour) }
+    static var selectiveBackupRules: SelectiveBackupRules {
+        SelectiveBackupRules(
+            skipScreenshots: !includeScreenshots,
+            skipScreenRecordings: skipScreenRecordings,
+            skipMessagingFolders: skipMessagingFolders,
+            quietHoursEnabled: quietHoursEnabled,
+            quietStartHour: quietHoursStartHour,
+            quietEndHour: quietHoursEndHour
+        )
+    }
     /// Back up photos hidden in Photos too. They're never shown in Lelvo and come back hidden.
     static var includeHidden: Bool { defaults.bool(forKey: Key.includeHidden) }
     static var encryptionEnabled: Bool { defaults.bool(forKey: Key.encryptionEnabled) }
@@ -136,8 +165,30 @@ enum Prefs {
     /// Off (default): nothing is queued on its own. "Back up now" queues everything not yet in the cloud;
     /// "Back up" on chosen photos queues just those.
     static var autoBackup: Bool { defaults.bool(forKey: Key.autoBackup) }
+    /// Per-provider UserDefaults key so users can keep fast video copies on for Telegram while turning them off on
+    /// Google Drive (or other BYOS providers), falling back to the legacy global `streamingCopies` default (`true`).
+    static func streamingCopiesKey(for kind: StorageKind?) -> String {
+        guard let kind else { return Key.streamingCopies }
+        return "\(Key.streamingCopies).\(kind.rawValue)"
+    }
+
+    static func streamingCopies(for kind: StorageKind?) -> Bool {
+        let key = streamingCopiesKey(for: kind)
+        if defaults.object(forKey: key) != nil { return defaults.bool(forKey: key) }
+        return defaults.bool(forKey: Key.streamingCopies)
+    }
+
+    static func setStreamingCopies(_ value: Bool, for kind: StorageKind?) {
+        let key = streamingCopiesKey(for: kind)
+        defaults.set(value, forKey: key)
+        if kind == nil { defaults.set(value, forKey: Key.streamingCopies) }
+    }
+
     /// Make a small fast version of each video while backing it up, so it plays at once from the cloud (role `sp`).
-    static var streamingCopies: Bool { defaults.bool(forKey: Key.streamingCopies) }
+    /// Reads the active storage provider's preference (defaulting to `true` until turned off manually).
+    static var streamingCopies: Bool {
+        streamingCopies(for: StorageWords.current.kind)
+    }
     static var loopVideos: Bool { defaults.bool(forKey: Key.loopVideos) }
     static var videoQuality: VideoQualityPreference {
         VideoQualityPreference(rawValue: defaults.string(forKey: Key.videoQuality) ?? "") ?? .automatic

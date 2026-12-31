@@ -222,9 +222,7 @@ publish their own code anyway, so the project keeps every contribution publishab
 ### 1.3 Telegram API terms (https://core.telegram.org/api/terms)
 
 - ✅ Own api_id (2.1) · ✅ in-app disclosure (2.2) · ✅ name and logo (2.3, 2.4) · 📝 listing disclosure (Phase 5.4)
-- [ ] 📝 **Before Lelvo Plus or any paid feature:** list every monetization method in the store description (3.2),
-      and re-read 3.3 (sponsored messages) and 1.5 (limits on using Telegram data for AI models). Plus's AI ideas
-      need checking against 1.5 first.
+- [x] 📝 **Lelvo Plus monetization disclosure (Telegram API 3.1–3.2):** all paid plans (Monthly, Yearly with 7-day free trial) are listed in the App Store description template below (Phase 5.4), and on-device ML runs only on local device photos (never Telegram downloads, per 1.5).
 - [ ] 📝 Optional: ask Telegram whether a backup app is fine, and keep any reply. The API terms list no contact, so try
       https://telegram.org/support and expect that they may not answer. A "no" is better to learn before launch. Text:
       ```
@@ -500,8 +498,8 @@ All three are live (the website is deployed by Cloudflare on every push to main)
       to be sold in the EU. You must decide this yourself. A trader's address, phone and email appear publicly on the EU
       product page, so use a P.O. box and a separate number if you can. As a non-trader, EU users are told consumer
       rights don't apply. Plan for trader status once paid Plus ships. Or leave the EU out of v1.
-- [ ] No in-app purchases, no ads, no external payment or donation links in the app (3.1.1). A "donate" link in the
-      app would need In-App Purchase; leave it out of v1.
+- [ ] In-App Purchases use StoreKit 2 only (`lelvo_plus_monthly`, `lelvo_plus_yearly`); no ads and no external payment
+      or donation links in the app (3.1.1).
 
 ### 5.3 App Privacy ("nutrition label")
 
@@ -552,10 +550,19 @@ Templates to adapt:
   • Background backup that continues where it left off
 
   Your data stays yours: the app has no servers, no accounts of its own, no analytics and
-  no ads. Photos go directly from your iPhone to your own Telegram account, and we never
-  receive them.
+  no ads. Photos go directly from your iPhone to your own Telegram account or Google Drive,
+  and we never receive them.
 
-  Storage in your Telegram account is subject to Telegram's terms.
+  Optional Lelvo Plus (auto-renewing subscriptions via the App Store):
+  • Monthly subscription ($2.99/month, renews automatically each month)
+  • Yearly subscription ($19.99/year with a 7-day free trial, renews automatically each year)
+  Plus unlocks optional tools including a second cloud copy, multiple libraries, Locked
+  Folder and App Lock, Smart Cleanup, on-device text and people search, encrypted share
+  links, selective backup rules, offline favorites and metadata editing. Backup, restore,
+  encryption and Free Up Space stay free, and your photos stay viewable and exportable if
+  Plus ends.
+
+  Storage in your Telegram account or Google Drive is subject to those services' terms.
   ```
 - [ ] Copyright: `2026 <Your Legal Name>` (the name on your Apple Developer account).
 - [ ] Support URL, Privacy URL, (Marketing URL).

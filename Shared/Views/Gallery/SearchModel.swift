@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import LelvoCore
 
@@ -9,8 +10,8 @@ final class SearchModel: ObservableObject {
     @Published private(set) var results: Set<String> = []
     /// Still looking for the current text, so an empty `results` doesn't mean "no results" yet.
     @Published private(set) var isPending = false
-    /// Free search found nothing, but Vision text/things would — show the Pro unlock row.
-    @Published private(set) var needsProForQuery = false
+    /// Free search found nothing, but Vision text/things would — show the Plus unlock row.
+    @Published private(set) var needsPlusForQuery = false
     /// Places, months and kinds under an empty field.
     @Published private(set) var suggestions = SearchSuggestions.empty
     /// The entries suggestions use as covers, by id.
@@ -23,6 +24,7 @@ final class SearchModel: ObservableObject {
     @Published private(set) var status = ""
     private var task: Task<Void, Never>?
     private var observer: NSObjectProtocol?
+    private var plusCancellable: AnyCancellable?
     private var freeIndex = SearchIndex.empty
     private var fullIndex = SearchIndex.empty
     private var entries: [GalleryEntry] = []
@@ -37,6 +39,16 @@ final class SearchModel: ObservableObject {
                 self?.rebuild(force: true)
             }
         }
+        // Re-run active queries and update status immediately when Plus unlocks or changes.
+        plusCancellable = PlusStore.shared.$isPlus
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in
+                Task { @MainActor in
+                    self?.refreshStatus()
+                    self?.rebuild(force: true)
+                }
+            }
     }
 
     /// The timeline changed: rebuild the word list (off the main thread) only when searchable fields changed.
@@ -63,7 +75,7 @@ final class SearchModel: ObservableObject {
         let entries = self.entries
         let previous = self.lastFingerprint
         let previousIncludeFree = self.lastIncludeFree
-        let includeFree = !ProStore.shared.isPro
+        let includeFree = !PlusStore.shared.isPlus
         let search = AppEnvironment.shared.search!
         corpusTask = Task {
             let result = await Task.detached(priority: .utility) { () -> (Int, Bool, SearchService.Indexes, SearchSuggestions, [String: GalleryEntry])? in
@@ -178,13 +190,13 @@ final class SearchModel: ObservableObject {
         let matched = suggestions.matching(text).filter { $0.title.caseInsensitiveCompare(trimmed) != .orderedSame }
         if matched != matches { matches = matched }
         guard !SearchMatcher.words(text).isEmpty else {
-            results = []; isPending = false; needsProForQuery = false; return
+            results = []; isPending = false; needsPlusForQuery = false; return
         }
         isPending = true
         let free = freeIndex
         let full = fullIndex
-        let isPro = ProStore.shared.isPro
-        if !isPro, lastIncludeFree == false {
+        let isPlus = PlusStore.shared.isPlus
+        if !isPlus, lastIncludeFree == false {
             rebuild(force: true)
             return
         }
@@ -194,18 +206,22 @@ final class SearchModel: ObservableObject {
                 guard !Task.isCancelled else { return }
             }
             let (freeHits, fullHits) = await Task.detached(priority: .userInitiated) {
-                isPro ? ([], full.search(text)) : (free.search(text), full.search(text))
+                isPlus ? ([], full.search(text)) : (free.search(text), full.search(text))
             }.value
+            let semanticHits = SemanticSearchService.shared.isReady
+                ? await SemanticSearchService.shared.search(query: text)
+                : []
             guard !Task.isCancelled, text == query else { return }
-            if isPro {
-                let set = Set(fullHits)
-                if set != results { results = set }
-                needsProForQuery = false
-            } else {
-                let set = Set(freeHits)
-                if set != results { results = set }
-                needsProForQuery = ProStore.offered && freeHits.isEmpty && !fullHits.isEmpty
-            }
+            let ranked = HybridSearchRanker.rank(
+                freeHits: freeHits,
+                plusLayer1Hits: fullHits,
+                semanticHits: semanticHits,
+                isPlus: isPlus,
+                plusOffered: PlusStore.offered && PlusReleaseFlags.smartSearch
+            )
+            let set = Set(ranked.orderedKeys)
+            if set != results { results = set }
+            needsPlusForQuery = ranked.needsPlusForQuery
             isPending = false
         }
     }
@@ -218,14 +234,14 @@ final class SearchModel: ObservableObject {
 
     private func refreshStatus() {
         let s = AppEnvironment.shared.search.status
-        let pro = ProStore.shared.isPro
+        let isPlus = PlusStore.shared.isPlus
         if s.total == 0 || s.indexed >= s.total {
-            if pro {
-                status = "Search looks at places, dates, and text and things in your photos, on this \(Device.name)."
-            } else if ProStore.offered {
-                status = "Places, dates and kinds are free. Text and things in a photo need Lelvo Pro."
+            if isPlus {
+                status = "Search looks at places, dates, text, and scenes in your photos, on this \(Device.name)."
+            } else if PlusStore.offered && PlusReleaseFlags.smartSearch {
+                status = "Places, dates, and media types are free. Text and scenes in photos are included with Lelvo Plus."
             } else {
-                status = "Search looks at places, dates, albums and kinds, on this \(Device.name)."
+                status = "Search looks at places, dates, albums, and media types, on this \(Device.name)."
             }
         } else {
             status = "\(s.indexed.formatted()) of \(s.total.formatted()) photos read for search. Reading continues while Lelvo is open."

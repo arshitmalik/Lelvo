@@ -299,6 +299,8 @@ final class BackupEngine: @unchecked Sendable {
 
     private var uploadSlots = UploadSlots(limit: BackupEngine.maxDriveUploads)
     private var uploadPacing = UploadPacing()
+    /// Serializes enqueue operations so concurrent manual "Back up" taps and auto-scans can't insert duplicate queued rows.
+    private let enqueueLock = NSLock()
 
     /// True when the device is noticeably hot (.serious or .critical): skip optional video/DNG transcoding and scale
     /// back parallel upload lanes so the phone cools down while originals still back up safely.
@@ -309,12 +311,23 @@ final class BackupEngine: @unchecked Sendable {
 
     /// False if the run was paused or cancelled first. A cancelled task's sleep returns at once, so without the check this
     /// would spin for as long as a note holds the slot.
+    /// Provider-aware upload parallelism (Telegram 2, Dropbox 2, OneDrive 3, Google Drive 4).
+    private var activeParallelUploads: Int {
+        switch env.library.location?.kind {
+        case .telegram: Self.maxConcurrentUploads
+        case .dropbox: DropboxProvider.parallelUploads
+        case .onedrive: OneDriveProvider.parallelUploads
+        case .webdav: WebDAVProvider.parallelUploads
+        default: Self.maxDriveUploads
+        }
+    }
+
     private func acquireLaneSlot(isCancelled: () -> Bool) async -> Bool {
         while !gate.withLock({
             let thermal = ProcessInfo.processInfo.thermalState
             let baseCap = env.usesTelegram
                 ? uploadPacing.maxConcurrent(freshSession: env.td.isFreshLoginSession, normalLimit: BackupEngine.maxConcurrentUploads)
-                : BackupEngine.maxDriveUploads
+                : activeParallelUploads
             let thermalCap: Int = switch thermal {
             case .critical: 1
             case .serious: min(baseCap, 2)
@@ -336,7 +349,7 @@ final class BackupEngine: @unchecked Sendable {
     /// A `FLOOD_WAIT` from the note holds the backup too, and the note is tried again once it's over.
     func withNoteSlot(_ send: () async throws -> Void) async throws {
         while true {
-            let noteCap = env.usesTelegram ? BackupEngine.maxConcurrentUploads : BackupEngine.maxDriveUploads
+            let noteCap = activeParallelUploads
             while !gate.withLock({ uploadSlots.acquireForNote(activeLimit: noteCap) }) {
                 do { try await Task.sleep(nanoseconds: 200_000_000) } catch {
                     gate.withLock { uploadSlots.stopWaitingForNote() }
@@ -457,6 +470,9 @@ final class BackupEngine: @unchecked Sendable {
     private var waitingLanes = 0
     private var pauseRequested = false
     private var lastLanePublish: [String: CFAbsoluteTime] = [:]
+    /// Cached `(photosChangeToken, unlinkedCloudOnlyIds)` from the last `relinkRestoredItems()` pass that found
+    /// 0 matches (guarded by `relinkLock`), preventing repeated full-library PhotoKit enumerations on every backup tap.
+    private var lastEmptyRelinkSignature: String?
     private var switchStopRequested = false
     private var laneTask: Task<Void, Never>?
     private var activeQueue: JobQueue?
@@ -598,14 +614,16 @@ final class BackupEngine: @unchecked Sendable {
     @discardableResult
     func enqueueNewAssets(force: Bool = false, among ids: Set<String>? = nil) -> Int {
         guard force || Prefs.autoBackup else { return 0 }
-        // Deleted from the cloud on purpose while still on this device: on the phone only until the user backs it up.
-        let known = ((try? env.store.knownLocalIdentifiers()) ?? []).union((try? env.store.offBackupLocalIdentifiers()) ?? [])
-        let fresh = env.photos.backupCandidates(among: ids).filter { !known.contains($0.localIdentifier) }
-        // Never block "Checking your photos…" with per-asset PHAssetResource XPC round-trips; `process` sets the real
-        // `primaryFilename` right before uploading each item.
-        let items = fresh.map { makeItem($0, lookupFilename: false) }
-        try? env.store.upsert(items)
-        return items.count
+        return enqueueLock.withLock {
+            // Deleted from the cloud on purpose while still on this device: on the phone only until the user backs it up.
+            let known = ((try? env.store.knownLocalIdentifiers()) ?? []).union((try? env.store.offBackupLocalIdentifiers()) ?? [])
+            let fresh = env.photos.backupCandidates(among: ids).filter { !known.contains($0.localIdentifier) }
+            // Never block "Checking your photos…" with per-asset PHAssetResource XPC round-trips; `process` sets the real
+            // `primaryFilename` right before uploading each item.
+            let items = fresh.map { makeItem($0, lookupFilename: false) }
+            try? env.store.upsert(items)
+            return items.count
+        }
     }
 
     /// Removes queued items whose photo was deleted from the phone before it was uploaded (see
@@ -649,20 +667,35 @@ final class BackupEngine: @unchecked Sendable {
 
     /// Everything that decides which photos are backed up; a change means photos that didn't change may now belong in.
     private var selectionFingerprint: String {
-        [Prefs.mediaFilter.rawValue, Prefs.dateFrom.map { String(Int64($0.timeIntervalSince1970)) } ?? "-",
-         String(Prefs.includeScreenshots), String(Prefs.includeHidden), Prefs.albumMode.rawValue,
-         Prefs.albumIds.sorted().joined(separator: ",")].joined(separator: "|")
+        var parts = [
+            Prefs.mediaFilter.rawValue,
+            Prefs.dateFrom.map { String(Int64($0.timeIntervalSince1970)) } ?? "-",
+            String(Prefs.includeScreenshots),
+            String(Prefs.includeHidden),
+            Prefs.albumMode.rawValue,
+            Prefs.albumIds.sorted().joined(separator: ",")
+        ]
+        // Keep the default fingerprint byte-compatible with main so upgrading never invalidates Photos' change token.
+        if Prefs.skipScreenRecordings || Prefs.skipMessagingFolders {
+            parts.append("sr:\(Prefs.skipScreenRecordings)")
+            parts.append("mf:\(Prefs.skipMessagingFolders)")
+        }
+        return parts.joined(separator: "|")
     }
 
     /// Queues photos added or edited since the last search, using Photos' change history (a full library read only
     /// when that history can't be used). Cheap when nothing changed, so the Camera action and app opens can call it.
     @discardableResult
-    func queueNewPhotos() -> Int {
+    func queueNewPhotos(isCancelled: @Sendable () -> Bool = { false }) -> Int {
         let started = Date()
         let search = beginPhotoSearch()
+        if isCancelled() { return 0 }
         let queued = enqueueNewAssets(force: true, among: search.changes.map { $0.inserted.union($0.updated) })
-        let edited = requeueEditedSinceBackup(among: search.changes?.updated)
-        finishPhotoSearch(search)
+        if isCancelled() { return queued }
+        let edited = requeueEditedSinceBackup(among: search.changes?.updated, isCancelled: isCancelled)
+        if !isCancelled() {
+            finishPhotoSearch(search)
+        }
         let how = search.changes.map { "\($0.inserted.count) new and \($0.updated.count) changed photos from Photos' history" } ?? "the whole library"
         appLog(String(format: "Looked for new photos in %@: %d queued, %d edits to check, in %.1f s", how, queued, edited, Date().timeIntervalSince(started)))
         return queued + edited
@@ -726,9 +759,23 @@ final class BackupEngine: @unchecked Sendable {
         defer { relinkLock.unlock() }
         guard PhotoLibraryService.hasAccess, !DemoMode.isActive else { return 0 }
         // Fast SQL check: skip decoding the library when every backed-up item is already linked to a local photo.
-        guard (try? env.store.hasCloudOnlyBackedUpItems()) == true else { return 0 }
+        guard (try? env.store.hasCloudOnlyBackedUpItems()) == true else {
+            lastEmptyRelinkSignature = nil
+            return 0
+        }
         let unlinked = (try? env.store.cloudOnlyBackedUpItems()) ?? []
-        guard !unlinked.isEmpty else { return 0 }
+        guard !unlinked.isEmpty else {
+            lastEmptyRelinkSignature = nil
+            return 0
+        }
+        // Skip re-scanning the entire Photos library when neither Photos' change token nor the cloud-only item set
+        // changed since the previous pass that found 0 local matches.
+        let relinkSignature: String? = env.photos.changeToken().map { token in
+            "\(token.base64EncodedString())|\(unlinked.count)|\(unlinked.map(\.id).sorted().joined(separator: ","))"
+        }
+        if let relinkSignature, relinkSignature == lastEmptyRelinkSignature {
+            return 0
+        }
         let linked = Set(((try? env.store.localIdentifiers(status: .backedUp)) ?? []).compactMap { $0 })
         let filter = RestoreLinker.Prefilter(unlinked: unlinked)
         var assets: [AssetKey] = []
@@ -753,7 +800,11 @@ final class BackupEngine: @unchecked Sendable {
         }
         appLog(String(format: "Relink: %d candidate photos, %d file names looked up, in %.1f s", assets.count, namesLookedUp, Date().timeIntervalSince(started)))
         let links = RestoreLinker.match(unlinked: unlinked, assets: assets)
-        guard !links.isEmpty else { return 0 }
+        guard !links.isEmpty else {
+            lastEmptyRelinkSignature = relinkSignature
+            return 0
+        }
+        lastEmptyRelinkSignature = nil
         let linkedAssets = Set(links.values)
         let pending = ((try? env.store.items(status: .queued)) ?? []) + ((try? env.store.items(status: .failed)) ?? []) + ((try? env.store.items(status: .tooLarge)) ?? [])
         let duplicates = pending.filter { $0.localIdentifier.map(linkedAssets.contains) == true }
@@ -770,27 +821,7 @@ final class BackupEngine: @unchecked Sendable {
     /// of being falsely marked backed up.
     @discardableResult
     func enqueue(localIdentifiers: [String]) -> Int {
-        var items: [MediaItem] = []
-        var trashed: [MediaItem] = []
-        for id in localIdentifiers {
-            try? env.store.allowBackup(localIdentifier: id)
-            if var existing = try? env.store.item(localIdentifier: id) {
-                // Never overwrite an in-flight upload or already backed-up item with a stale snapshot.
-                guard existing.status != .backedUp, existing.status != .uploading else { continue }
-                if existing.status == .trashed {
-                    trashed.append(existing)
-                    continue
-                }
-                if existing.status == .failed { existing.job = JobMachine.reduce(existing.job, .retry) }
-                existing.chosen = true
-                items.append(existing)
-            } else if let asset = env.photos.asset(localIdentifier: id) {
-                var item = makeItem(asset)
-                item.chosen = true
-                items.append(item)
-            }
-        }
-        try? env.store.upsert(items)
+        let (items, trashed) = prepareManualEnqueue(localIdentifiers: localIdentifiers)
         prioritizeIfRunning(items)
         if !trashed.isEmpty {
             Task.detached(priority: .userInitiated) { [weak self] in
@@ -803,29 +834,52 @@ final class BackupEngine: @unchecked Sendable {
     /// Async version of `enqueue` that awaits cloud-verified recovery of any trashed items before returning.
     @discardableResult
     func enqueueAndRecover(localIdentifiers: [String]) async -> (queued: Int, recovered: Int) {
-        var items: [MediaItem] = []
-        var trashed: [MediaItem] = []
-        for id in localIdentifiers {
-            try? env.store.allowBackup(localIdentifier: id)
-            if var existing = try? env.store.item(localIdentifier: id) {
-                guard existing.status != .backedUp, existing.status != .uploading else { continue }
-                if existing.status == .trashed {
-                    trashed.append(existing)
-                    continue
-                }
-                if existing.status == .failed { existing.job = JobMachine.reduce(existing.job, .retry) }
-                existing.chosen = true
-                items.append(existing)
-            } else if let asset = env.photos.asset(localIdentifier: id) {
-                var item = makeItem(asset)
-                item.chosen = true
-                items.append(item)
-            }
-        }
-        try? env.store.upsert(items)
+        let (items, trashed) = prepareManualEnqueue(localIdentifiers: localIdentifiers)
         prioritizeIfRunning(items)
         let outcome = await recoverOrRequeue(trashed)
         return (items.count + outcome.requeued, outcome.recovered)
+    }
+
+    /// Serialized, deduplicated manual enqueue. Uses batch PHAsset fetch and skips slow per-asset `PHAssetResource`
+    /// filename lookups on large selections so "Select All → Back up" finishes in milliseconds without racing.
+    private func prepareManualEnqueue(localIdentifiers: [String]) -> (items: [MediaItem], trashed: [MediaItem]) {
+        var seen = Set<String>()
+        let uniqueIds = localIdentifiers.filter { seen.insert($0).inserted }
+        guard !uniqueIds.isEmpty else { return ([], []) }
+
+        return enqueueLock.withLock {
+            let lookupNames = uniqueIds.count <= 200
+            var items: [MediaItem] = []
+            var trashed: [MediaItem] = []
+            var missingIds: [String] = []
+            for id in uniqueIds {
+                try? env.store.allowBackup(localIdentifier: id)
+                if var existing = try? env.store.item(localIdentifier: id) {
+                    // Never overwrite an in-flight upload or already backed-up item with a stale snapshot.
+                    guard existing.status != .backedUp, existing.status != .uploading else { continue }
+                    if existing.status == .trashed {
+                        trashed.append(existing)
+                        continue
+                    }
+                    if existing.status == .failed { existing.job = JobMachine.reduce(existing.job, .retry) }
+                    existing.chosen = true
+                    items.append(existing)
+                } else {
+                    missingIds.append(id)
+                }
+            }
+            if !missingIds.isEmpty {
+                let assets = env.photos.assets(localIdentifiers: missingIds)
+                for id in missingIds {
+                    guard let asset = assets[id] else { continue }
+                    var item = makeItem(asset, lookupFilename: lookupNames)
+                    item.chosen = true
+                    items.append(item)
+                }
+            }
+            try? env.store.upsert(items)
+            return (items, trashed)
+        }
     }
 
     /// Verifies trashed items still exist in the cloud before recovering them. Any whose cloud objects were
@@ -912,6 +966,13 @@ final class BackupEngine: @unchecked Sendable {
             Prefs.backupPaused = false
         } else if Prefs.backupPaused {
             summary.error = "Backup is paused. Open Lelvo and tap Back up now to resume."
+            return summary
+        } else if Prefs.selectiveBackupRules.isQuietHour(
+            hour: Calendar.current.component(.hour, from: Date()),
+            isPlus: PlusStore.isPlusSnapshot
+        ) {
+            appLog("Automatic backup paused for quiet hours")
+            summary.error = "Paused for quiet hours."
             return summary
         }
         if DemoMode.isActive {
@@ -1027,9 +1088,21 @@ final class BackupEngine: @unchecked Sendable {
         }
         await publish { $0.message = "Checking your photos…" }
         relinkRestoredItems()
-        dropDeletedQueuedItems()
-        dropExcludedQueuedItems()
-        if includeNew || Prefs.autoBackup { queueNewPhotos() }
+        if !isCancelled() {
+            if let removed = try? env.store.deduplicateQueuedItems(), removed > 0 {
+                appLog("Removed \(removed) duplicate queued items")
+            }
+        }
+        if !isCancelled() { dropDeletedQueuedItems() }
+        if !isCancelled() { dropExcludedQueuedItems() }
+        if !isCancelled(), includeNew || Prefs.autoBackup { queueNewPhotos(isCancelled: isCancelled) }
+        if isCancelled() {
+            if isPauseRequested { summary.error = pausedSummaryMessage() }
+            let final = summary
+            await publish { $0.isRunning = false; $0.lastSummary = final; $0.message = final.text }
+            if userStarted { await announce(final) }
+            return summary
+        }
 
         // Items left "uploading" by a killed process go back to pending. A Takeout import's own uploads aren't ours:
         // resetting one mid-upload made it look failed and offered to delete it.
@@ -1051,19 +1124,31 @@ final class BackupEngine: @unchecked Sendable {
         }
 
         let onlyChosen = !includeNew && !Prefs.autoBackup
-        let runnable = runnableItems(now: Date(), onlyChosen: onlyChosen)
         // Videos wait for Wi-Fi when only photos may use mobile data. Same filter as a short run (photos only).
         let photosOnly = shortRun || networkAllowance() == .photosOnly
         if photosOnly, !shortRun { appLog("On mobile data: photos only, videos wait for Wi-Fi") }
-        // Ids only. Each upload reads its own row, so a long run doesn't keep every queued photo in memory.
-        let selected = photosOnly ? UploadOrder.forShortRun(runnable) : runnable
-        let initialDeferredVideos = photosOnly && !shortRun ? max(0, runnable.count - selected.count) : 0
-        let queue = JobQueue(ids: selected.map(\.id), photosOnly: photosOnly)
+        // Scope `runnable`, `selected`, and `videoItems` tightly so tens of thousands of full `MediaItem` structs
+        // are released immediately instead of staying pinned in RAM for the entire backup run.
+        let plan: (ids: [String], initialDeferredVideos: Int, photoCount: Int, videoCount: Int, videoSeconds: Double) = {
+            let runnable = runnableItems(now: Date(), onlyChosen: onlyChosen)
+            let selected = photosOnly ? UploadOrder.forShortRun(runnable) : runnable
+            let deferred = photosOnly && !shortRun ? max(0, runnable.count - selected.count) : 0
+            var photos = 0, videos = 0
+            var seconds = 0.0
+            for item in selected {
+                if item.kind == .video {
+                    videos += 1
+                    seconds += max(item.duration ?? BackupTimeEstimator.fallbackVideoDuration, 1)
+                } else {
+                    photos += 1
+                }
+            }
+            return (selected.map(\.id), deferred, photos, videos, seconds)
+        }()
+        let initialDeferredVideos = plan.initialDeferredVideos
+        let queue = JobQueue(ids: plan.ids, photosOnly: photosOnly)
         gate.withLock { activeQueue = queue }
         let total = await queue.count
-        let photoCount = selected.filter { $0.kind != .video }.count
-        let videoItems = selected.filter { $0.kind == .video }
-        let videoSeconds = videoItems.reduce(0.0) { $0 + max($1.duration ?? BackupTimeEstimator.fallbackVideoDuration, 1) }
         await publish { a in
             a.done = 0
             a.total = total
@@ -1074,7 +1159,7 @@ final class BackupEngine: @unchecked Sendable {
             a.lanes = [:]
             a.uploaded = 0
             a.failed = 0
-            a.beginEstimate(photos: photoCount, videos: videoItems.count, videoSeconds: videoSeconds)
+            a.beginEstimate(photos: plan.photoCount, videos: plan.videoCount, videoSeconds: plan.videoSeconds)
         }
         let startMB = AppMemory.footprintMB()
         _ = peakRAM.record(startMB)
@@ -1092,7 +1177,7 @@ final class BackupEngine: @unchecked Sendable {
         // ends the run soon after the deadline. Seen on the iPhone: a run meant for 25 s lasted 54 s.
         let startBy = shortRun ? deadline?.addingTimeInterval(-8) : deadline
         let counter = Counter()
-        let laneCount = env.usesTelegram ? Self.maxConcurrentUploads : Self.maxDriveUploads
+        let laneCount = activeParallelUploads
         let lanes = Task { await withTaskGroup(of: Void.self) { group in
             for lane in 0..<laneCount {
                 group.addTask { [self] in
@@ -1156,15 +1241,31 @@ final class BackupEngine: @unchecked Sendable {
                         }
                         let done = await counter.record(outcome, isVideo: item.kind == .video)
                         let snap = await counter.snapshot()
+                        // Keep TDLib's internal file/chat cache bounded during huge 25k-item backups so RAM
+                        // never creeps toward iOS jetsam limits on 4–6 GB devices (iPhone 12 Pro / 13 Pro).
+                        if env.usesTelegram && done > 0 && done % 40 == 0 && AppMemory.footprintMB() >= 250 {
+                            await env.td.optimizeStorage(maxBytes: Prefs.mediaCacheBytes)
+                        }
                         progress?(done, total)
                         let landed = outcome == .uploaded ? item.localIdentifier : nil
                         let isVideo = item.kind == .video
                         let videoDuration = item.duration
                         let wasUploaded = outcome == .uploaded
                         await publish { a in
-                            a.done = done; a.uploaded = snap.uploaded + snap.duplicate; a.failed = snap.failed
+                            // Two lanes publish concurrently; keep counters monotonic if an earlier lane lands on MainActor second.
+                            a.done = max(a.done, done)
+                            a.uploaded = max(a.uploaded, snap.uploaded + snap.duplicate)
+                            a.failed = max(a.failed, snap.failed)
                             a.recordEstimateCompletion(isVideo: isVideo, videoDuration: videoDuration, uploaded: wasUploaded)
-                            if let landed { a.landed = BackupActivity.Landed(localIdentifier: landed, sequence: done) }
+                            if let landed { a.landed = BackupActivity.Landed(localIdentifier: landed, sequence: a.done) }
+                        }
+                        // Pipelined Multi-Copy: feed each confirmed upload straight to Step 2 in parallel
+                        // so the second cloud starts copying immediately (with zero Drive re-download via handoff).
+                        if wasUploaded && !shortRun && MultiCopyService.isSecondCopyPipelineEnabledSnapshot {
+                            let confirmedId = item.id
+                            Task { @MainActor in
+                                MultiCopyService.shared.enqueueConfirmedPrimaryItem(confirmedId)
+                            }
                         }
                     }
                 }
@@ -1193,7 +1294,16 @@ final class BackupEngine: @unchecked Sendable {
         summary.videosWaitingForWiFi = await MainActor.run { BackupActivity.shared.videosWaitingForWiFi }
         await env.enforceCacheLimits()
         await GalleryActions.emptyExpiredTrash()
-        if summary.uploaded > 0 { UserDefaults.standard.set(Date(), forKey: Prefs.Key.lastBackupAt) }
+        if summary.uploaded > 0 {
+            UserDefaults.standard.set(Date(), forKey: Prefs.Key.lastBackupAt)
+            if !shortRun {
+                Task { @MainActor in
+                    if !ContinuedBackup.handlesSecondCopyInline {
+                        MultiCopyService.shared.triggerAutoMirrorIfNeeded()
+                    }
+                }
+            }
+        }
         if isPauseRequested {
             summary.error = summary.uploaded > 0
                 ? "Paused after \(summary.uploaded) \(summary.uploaded == 1 ? "item" : "items"). Tap Resume backup to continue."
@@ -1659,8 +1769,13 @@ final class BackupEngine: @unchecked Sendable {
         var wastedBytes: Int64 { extras.reduce(0) { $0 + $1.fileSize + ($1.pairedVideoSize ?? 0) + ($1.editedSize ?? 0) } }
     }
 
-    func cloudDuplicateGroups() -> [CloudDuplicateGroup] {
-        let items = ((try? env.store.items(status: .backedUp)) ?? []).filter { !$0.sha256.isEmpty }
+    func cloudDuplicateGroups(excludingLocalIds: Set<String> = []) -> [CloudDuplicateGroup] {
+        // Never surface Locked Folder items inside unlocked Smart Cleanup review.
+        let items = ((try? env.store.items(status: .backedUp)) ?? []).filter { item in
+            !item.sha256.isEmpty &&
+                item.locked != true &&
+                !(item.localIdentifier.map(excludingLocalIds.contains) ?? false)
+        }
         let present = env.photos.existingIdentifiers(items.compactMap(\.localIdentifier))
         struct DupKey: Hashable { let sha256: String; let editHash: String?; let hasEdit: Bool }
         return Dictionary(grouping: items, by: { DupKey(sha256: $0.sha256, editHash: $0.roleHashes?["e"], hasEdit: $0.hasEdit == true) }).values.compactMap { group in
@@ -1703,25 +1818,105 @@ final class BackupEngine: @unchecked Sendable {
         var id: String { item.id }
     }
 
-    func phoneDuplicateGroups() -> [PhoneDuplicateGroup] {
+    func phoneDuplicateGroups(excludingLocalIds: Set<String> = []) -> [PhoneDuplicateGroup] {
         let aliases = (try? env.store.aliases()) ?? []
         let present = env.photos.existingIdentifiers(aliases.map(\.localIdentifier))
-        let byItem = Dictionary(grouping: aliases.filter { present.contains($0.localIdentifier) }, by: \.itemId)
-        let items = Dictionary(((try? env.store.items(ids: byItem.keys)) ?? []).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let byItem = Dictionary(
+            grouping: aliases.filter { present.contains($0.localIdentifier) && !excludingLocalIds.contains($0.localIdentifier) },
+            by: \.itemId
+        )
+        let items = Dictionary(((try? env.store.items(ids: byItem.keys)) ?? [])
+            .filter { $0.status == .backedUp }
+            .map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let originals = env.photos.existingIdentifiers(items.values.compactMap(\.localIdentifier))
+        let aliasAssets = env.photos.assets(localIdentifiers: Array(present))
         return byItem.compactMap { itemId, rows in
-            guard let item = items[itemId] else { return nil }
+            guard let item = items[itemId], item.locked != true else { return nil }
+            if let local = item.localIdentifier, excludingLocalIds.contains(local) { return nil }
+            let safeCopies = rows.map(\.localIdentifier).filter { id in
+                guard let asset = aliasAssets[id] else { return false }
+                return !env.freeUpSpace.hasUnbackedChanges(item, asset: asset)
+            }
+            guard !safeCopies.isEmpty else { return nil }
             let original = item.localIdentifier.flatMap { originals.contains($0) ? $0 : nil }
-            return PhoneDuplicateGroup(item: item, original: original, copies: rows.map(\.localIdentifier))
+            return PhoneDuplicateGroup(item: item, original: original, copies: safeCopies)
         }
         .sorted { ($0.item.creationDate ?? .distantPast) > ($1.item.creationDate ?? .distantPast) }
     }
 
     /// Deletes duplicate copies from the photo library (iOS asks to confirm) and forgets their aliases.
+    /// Any alias whose canonical original is no longer on this device is verified against cloud storage first.
     func deletePhoneCopies(_ localIdentifiers: [String]) async throws -> Int {
-        try await env.photos.deleteAssets(localIdentifiers)
-        let still = env.photos.existingIdentifiers(localIdentifiers)
-        let gone = localIdentifiers.filter { !still.contains($0) }
+        guard !localIdentifiers.isEmpty else { return 0 }
+        let requested = Set(localIdentifiers)
+        let aliases = ((try? env.store.aliases()) ?? []).filter { requested.contains($0.localIdentifier) }
+        let itemIdByAlias = Dictionary(aliases.map { ($0.localIdentifier, $0.itemId) }, uniquingKeysWith: { a, _ in a })
+        let initialItems = Dictionary(((try? env.store.items(ids: Set(itemIdByAlias.values))) ?? [])
+            .map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let existingOriginals = env.photos.existingIdentifiers(initialItems.values.compactMap(\.localIdentifier))
+        let aliasAssets = env.photos.assets(localIdentifiers: localIdentifiers)
+
+        var needsCloudCheck: [String] = []
+        var safeWithOriginal: [String] = []
+        for id in localIdentifiers {
+            guard let itemId = itemIdByAlias[id],
+                  let item = initialItems[itemId],
+                  item.status == .backedUp,
+                  let asset = aliasAssets[id],
+                  !env.freeUpSpace.hasUnbackedChanges(item, asset: asset) else { continue }
+            if let orig = item.localIdentifier, existingOriginals.contains(orig) {
+                safeWithOriginal.append(id)
+            } else {
+                needsCloudCheck.append(id)
+            }
+        }
+
+        var safeIds = safeWithOriginal
+        if !needsCloudCheck.isEmpty {
+            // Canonical original left the device: confirm the cloud copy is intact before deleting the last local copy.
+            var caughtUp = false
+            if env.library.isUnlocked {
+                do {
+                    try await env.library.catchUp()
+                    caughtUp = !env.library.needsRepairScan
+                } catch {
+                    AppLog.shared.warn("Delete phone copies: couldn't check \(StorageWords.current.yourLibrary); keeping \(needsCloudCheck.count) item(s)")
+                }
+            }
+            if caughtUp {
+                let checkItemIds = Set(needsCloudCheck.compactMap { itemIdByAlias[$0] })
+                let refreshed = Dictionary(((try? env.store.items(ids: checkItemIds)) ?? [])
+                    .map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+                let verifiedItems = refreshed.values.filter { $0.status == .backedUp }
+                let known = try? await env.freeUpSpace.describeParts(of: Array(verifiedItems), skippingFresh: false)
+                var verifiedCache: [String: Bool] = [:]
+                for id in needsCloudCheck {
+                    guard let itemId = itemIdByAlias[id],
+                          let item = refreshed[itemId],
+                          item.status == .backedUp,
+                          let asset = aliasAssets[id],
+                          !env.freeUpSpace.hasUnbackedChanges(item, asset: asset) else { continue }
+                    let ok: Bool
+                    if let cached = verifiedCache[itemId] {
+                        ok = cached
+                    } else {
+                        let result = await env.freeUpSpace.verify(item, known: known)
+                        verifiedCache[itemId] = result
+                        ok = result
+                    }
+                    if ok {
+                        safeIds.append(id)
+                    } else {
+                        AppLog.shared.warn("Delete phone copies: kept \(item.filename), it couldn't be confirmed in \(StorageWords.current.name)")
+                    }
+                }
+            }
+        }
+
+        guard !safeIds.isEmpty else { return 0 }
+        try await env.photos.deleteAssets(safeIds)
+        let still = env.photos.existingIdentifiers(safeIds)
+        let gone = safeIds.filter { !still.contains($0) }
         for id in gone { try? env.store.removeAlias(localIdentifier: id) }
         return gone.count
     }
@@ -1732,7 +1927,7 @@ final class BackupEngine: @unchecked Sendable {
     /// edited version. Runs only for "Back up now" (or automatic backup). Returns how many were queued.
     /// `among`: only these photos (changed ones from Photos' history), nil for every backed-up photo.
     @discardableResult
-    func requeueEditedSinceBackup(among changed: Set<String>? = nil) -> Int {
+    func requeueEditedSinceBackup(among changed: Set<String>? = nil, isCancelled: @Sendable () -> Bool = { false }) -> Int {
         guard PhotoLibraryService.hasAccess else { return 0 }
         if let changed, changed.isEmpty { return 0 }
         let rawItems: [MediaItem]
@@ -1744,18 +1939,37 @@ final class BackupEngine: @unchecked Sendable {
         let items = rawItems.filter { $0.cloudParts != nil && $0.localIdentifier != nil }
         let assets = items.isEmpty ? [:] : env.photos.assets(localIdentifiers: items.compactMap(\.localIdentifier))
         var queued: [MediaItem] = []
+        var confirmedUnedited: [MediaItem] = []
         var unknownDate = 0
         for var item in items {
+            if isCancelled() { break }
             guard let id = item.localIdentifier, let asset = assets[id] else { continue }
             let since = item.assetModifiedAt ?? item.uploadedAt
             // A newer date first: looking up the edit is the slow part, and most photos aren't edited.
             if let since, let modified = asset.modificationDate, modified <= since.addingTimeInterval(1) { continue }
-            guard EditCheck.needsUpload(phoneHasEdit: env.photos.editedResource(for: asset) != nil,
+            let phoneHasEdit = autoreleasepool { env.photos.editedResource(for: asset) != nil }
+            if !phoneHasEdit {
+                // Stamp `assetModifiedAt` once confirmed unedited so future full scans skip `PHAssetResource` XPC in O(1);
+                // any later edit advances `asset.modificationDate` and is still detected immediately.
+                if let modified = asset.modificationDate, item.assetModifiedAt != modified {
+                    item.assetModifiedAt = modified
+                    confirmedUnedited.append(item)
+                }
+                continue
+            }
+            guard EditCheck.needsUpload(phoneHasEdit: true,
                                         modified: asset.modificationDate, backedUpAt: since) else { continue }
             if since == nil { unknownDate += 1 }
             item.status = .queued
             item.editCheck = true
             queued.append(item)
+        }
+        if !confirmedUnedited.isEmpty {
+            try? env.store.upsert(confirmedUnedited)
+        }
+        if isCancelled() {
+            if !queued.isEmpty { try? env.store.upsert(queued) }
+            return queued.count
         }
         // Copies linked to a backed-up photo as duplicates, edited while the cloud has no edit: taken for duplicates
         // before edits counted, they're backed up as their own photos.
@@ -1766,8 +1980,10 @@ final class BackupEngine: @unchecked Sendable {
                                   uniquingKeysWith: { a, _ in a })
             let aliasAssets = env.photos.assets(localIdentifiers: aliases.map(\.localIdentifier))
             for alias in aliases {
-                guard let asset = aliasAssets[alias.localIdentifier], let twin = byId[alias.itemId], twin.hasEdit != true,
-                      env.photos.editedResource(for: asset) != nil else { continue }
+                if isCancelled() { break }
+                guard let asset = aliasAssets[alias.localIdentifier], let twin = byId[alias.itemId], twin.hasEdit != true else { continue }
+                let hasEdit = autoreleasepool { env.photos.editedResource(for: asset) != nil }
+                guard hasEdit else { continue }
                 try? env.store.removeAlias(localIdentifier: alias.localIdentifier)
                 queued.append(makeItem(asset, lookupFilename: false))
                 editedCopies += 1
@@ -2326,6 +2542,197 @@ final class BackupEngine: @unchecked Sendable {
         progress(LargePhotoOptimizationProgress(done: done, total: total, currentName: "", phase: ""))
         appLog("Library optimization finished: \(created) photos, \(videosCreated) videos, \(removed) removed, \(skipped) skipped, \(failed) failed\(stopped ? ", stopped" : "")")
         return LargePhotoOptimizationResult(created: created, videosCreated: videosCreated, removed: removed, skipped: skipped, failed: failed, stopped: stopped, stopReason: stopReason)
+    }
+
+    struct FastVideoCleanupProgress: Sendable {
+        let done: Int
+        let total: Int
+        let freedBytes: Int64
+        let currentName: String
+        let phase: String
+    }
+
+    struct FastVideoCleanupResult: Sendable {
+        let removed: Int
+        let freedBytes: Int64
+        let skipped: Int
+        let failed: Int
+        let stopped: Bool
+        let stopReason: String?
+    }
+
+    /// Safely removes optional `sp` fast video copies from the connected cloud library to reclaim storage space.
+    /// Enforces `FastCopyCleanupPlanner.removableRefs(for:)` on a fresh SQLite read right before every delete so
+    /// original videos (`o`), edits (`e`), Live Photos (`pv`), thumbnails (`t`), and screen copies (`d`) can never be
+    /// touched. Paces deletes per provider (batched on Telegram with FLOOD_WAIT, ~3-4 req/s on Drive).
+    func removeFastVideoCopies(progress: @escaping @Sendable (FastVideoCleanupProgress) -> Void) async -> FastVideoCleanupResult {
+        guard !DemoMode.isActive, let loc = env.library.location else {
+            return FastVideoCleanupResult(removed: 0, freedBytes: 0, skipped: 0, failed: 0, stopped: false, stopReason: LibraryError.noLibrary.localizedDescription)
+        }
+        guard env.library.isUnlocked else {
+            return FastVideoCleanupResult(removed: 0, freedBytes: 0, skipped: 0, failed: 0, stopped: false, stopReason: LibraryError.locked.localizedDescription)
+        }
+        guard !isRunning else {
+            return FastVideoCleanupResult(removed: 0, freedBytes: 0, skipped: 0, failed: 0, stopped: false, stopReason: "Pause the current backup before removing fast video copies.")
+        }
+        guard NetworkStatus.shared.isOnline else {
+            return FastVideoCleanupResult(removed: 0, freedBytes: 0, skipped: 0, failed: 0, stopped: false, stopReason: "Connect to the internet to remove fast video copies.")
+        }
+
+        let candidates = ((try? env.store.items(status: .backedUp)) ?? [])
+            .filter { !FastCopyCleanupPlanner.removableRefs(for: $0).isEmpty }
+        let total = candidates.count
+        guard total > 0 else {
+            return FastVideoCleanupResult(removed: 0, freedBytes: 0, skipped: 0, failed: 0, stopped: false, stopReason: nil)
+        }
+
+        var done = 0
+        var removed = 0
+        var freedBytes: Int64 = 0
+        var skipped = 0
+        var failed = 0
+        var stopped = false
+        var stopReason: String?
+
+        await BackupRun.$location.withValue(loc) {
+            guard let storage = runStorage() else {
+                stopReason = LibraryError.noLibrary.localizedDescription
+                return
+            }
+
+            if storage.kind == .telegram {
+                // Batch up to 50 `sp` refs per Telegram `deleteMessages` call so 1,000 videos take ~20 gentle calls.
+                var idx = 0
+                while idx < candidates.count {
+                    if Task.isCancelled { stopped = true; break }
+                    await waitForFloodPause(isCancelled: { Task.isCancelled })
+                    if Task.isCancelled { stopped = true; break }
+                    await paceUploadStart()
+
+                    var batchItems: [(item: MediaItem, refs: [ObjectRef], bytes: Int64)] = []
+                    var batchRefs: [ObjectRef] = []
+                    while idx < candidates.count, batchRefs.count < 50 {
+                        let cand = candidates[idx]
+                        idx += 1
+                        guard let latest = try? env.store.item(id: cand.id) else {
+                            skipped += 1; done += 1; continue
+                        }
+                        let refs = FastCopyCleanupPlanner.removableRefs(for: latest)
+                        guard !refs.isEmpty else {
+                            skipped += 1; done += 1; continue
+                        }
+                        if !batchRefs.isEmpty, batchRefs.count + refs.count > 50 {
+                            idx -= 1
+                            break
+                        }
+                        batchRefs.append(contentsOf: refs)
+                        batchItems.append((latest, refs, FastCopyCleanupPlanner.removableBytes(for: latest)))
+                    }
+                    guard !batchItems.isEmpty else { continue }
+                    progress(FastVideoCleanupProgress(done: done, total: total, freedBytes: freedBytes,
+                                                      currentName: batchItems[0].item.filename, phase: "Removing fast copies…"))
+
+                    var floodRetries = 0
+                    batchLoop: while true {
+                        if Task.isCancelled { stopped = true; break batchLoop }
+                        do {
+                            try await storage.delete(batchRefs)
+                            for entry in batchItems {
+                                _ = try? env.store.update(id: entry.item.id) {
+                                    $0.cloudParts?["sp"] = nil
+                                    $0.expectedParts?["sp"] = nil
+                                    $0.roleHashes?["sp"] = nil
+                                }
+                                env.reader.forget(entry.item, role: "sp")
+                                removed += 1
+                                freedBytes += entry.bytes
+                                done += 1
+                            }
+                            break batchLoop
+                        } catch {
+                            if Self.isCancellation(error) || Task.isCancelled { stopped = true; break batchLoop }
+                            if case .floodWait(let s)? = error.backupKind, floodRetries < 2 {
+                                floodRetries += 1
+                                let wait = max(1, s)
+                                holdForFlood(wait)
+                                progress(FastVideoCleanupProgress(done: done, total: total, freedBytes: freedBytes,
+                                                                  currentName: batchItems[0].item.filename,
+                                                                  phase: "Waiting \(wait) s for \(StorageWords.current.name)…"))
+                                try? await Task.sleep(nanoseconds: UInt64(wait) * 1_000_000_000)
+                                continue batchLoop
+                            }
+                            if let se = error as? StorageError, se == .authExpired || se == .authRevoked {
+                                stopReason = error.localizedDescription
+                                break batchLoop
+                            }
+                            failed += batchItems.count
+                            done += batchItems.count
+                            AppLog.shared.warn("Fast video copy cleanup batch failed: \(error.localizedDescription)")
+                            break batchLoop
+                        }
+                    }
+                    if stopped || stopReason != nil { break }
+                }
+            } else {
+                // Google Drive and other HTTP providers: 1 item at a time with gentle ~250 ms pacing (~3-4 req/s max).
+                for cand in candidates {
+                    if Task.isCancelled { stopped = true; break }
+                    progress(FastVideoCleanupProgress(done: done, total: total, freedBytes: freedBytes,
+                                                      currentName: cand.filename, phase: "Removing fast copy…"))
+
+                    guard let latest = try? env.store.item(id: cand.id) else {
+                        skipped += 1; done += 1; continue
+                    }
+                    let refs = FastCopyCleanupPlanner.removableRefs(for: latest)
+                    let bytes = FastCopyCleanupPlanner.removableBytes(for: latest)
+                    guard !refs.isEmpty else {
+                        skipped += 1; done += 1; continue
+                    }
+
+                    var retries = 0
+                    itemLoop: while true {
+                        if Task.isCancelled { stopped = true; break itemLoop }
+                        do {
+                            try await storage.delete(refs)
+                            _ = try? env.store.update(id: latest.id) {
+                                $0.cloudParts?["sp"] = nil
+                                $0.expectedParts?["sp"] = nil
+                                $0.roleHashes?["sp"] = nil
+                            }
+                            env.reader.forget(latest, role: "sp")
+                            removed += 1
+                            freedBytes += bytes
+                            break itemLoop
+                        } catch {
+                            if Self.isCancellation(error) || Task.isCancelled { stopped = true; break itemLoop }
+                            if case .floodWait(let s)? = error.backupKind, retries < 2 {
+                                retries += 1
+                                let wait = max(1, s)
+                                progress(FastVideoCleanupProgress(done: done, total: total, freedBytes: freedBytes,
+                                                                  currentName: latest.filename,
+                                                                  phase: "Waiting \(wait) s for \(StorageWords.current.name)…"))
+                                try? await Task.sleep(nanoseconds: UInt64(wait) * 1_000_000_000)
+                                continue itemLoop
+                            }
+                            if let se = error as? StorageError, se == .authExpired || se == .authRevoked {
+                                stopReason = error.localizedDescription
+                                break itemLoop
+                            }
+                            failed += 1
+                            AppLog.shared.warn("Fast video copy cleanup failed for \(latest.filename): \(error.localizedDescription)")
+                            break itemLoop
+                        }
+                    }
+                    if stopped || stopReason != nil { break }
+                    done += 1
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
+            }
+        }
+
+        progress(FastVideoCleanupProgress(done: done, total: total, freedBytes: freedBytes, currentName: "", phase: ""))
+        appLog("Fast video copy cleanup finished: \(removed) removed (\(Format.bytes(freedBytes)) freed), \(skipped) skipped, \(failed) failed\(stopped ? ", stopped" : "")")
+        return FastVideoCleanupResult(removed: removed, freedBytes: freedBytes, skipped: skipped, failed: failed, stopped: stopped, stopReason: stopReason)
     }
 
     /// Self-heals an older cloud-only big photo (e.g. a 31 MB DNG) that had no `d` screen copy yet: once the viewer

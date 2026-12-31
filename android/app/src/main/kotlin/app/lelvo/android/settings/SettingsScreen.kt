@@ -1,6 +1,7 @@
 package app.lelvo.android.settings
 
-import app.lelvo.data.ProStore
+import app.lelvo.data.PlusReleaseFlags
+import app.lelvo.data.PlusStore
 import androidx.compose.foundation.layout.Column
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.clickable
@@ -34,10 +35,14 @@ import kotlinx.coroutines.withContext
 import app.lelvo.android.R
 import app.lelvo.android.backup.SaveAllScreen
 import app.lelvo.android.backup.SecondCopyScreen
+import app.lelvo.android.collections.LockedFolderScreen
 import app.lelvo.android.collections.MemoriesSettingsScreen
+import app.lelvo.android.viewer.ViewerScreen
 import app.lelvo.android.shell.Messages
 import app.lelvo.android.ui.theme.Lelvo
 import app.lelvo.core.support.Feedback
+import app.lelvo.core.onboarding.StorageKind
+import app.lelvo.core.storage.StorageCapabilities
 import app.lelvo.telegram.TelegramException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -51,11 +56,15 @@ private sealed interface Page {
     data object Background : Page
     data object Albums : Page
     data object Memories : Page
-    data object Pro : Page
+    data object Plus : Page
     data object Storage : Page
+    data object Insights : Page
+    data object ShareLinks : Page
     data object DownloadCopy : Page
     data object SaveAll : Page
     data object Encryption : Page
+    data object LockedFolderSettings : Page
+    data object LockedFolder : Page
     data object Logs : Page
     data object HelpSupport : Page
     data class Feedback(val kind: app.lelvo.core.support.Feedback.Kind) : Page
@@ -81,6 +90,7 @@ fun SettingsScreen(
 ) {
     var pages by remember { mutableStateOf(emptyList<Page>()) }
     var deleting by remember { mutableStateOf(false) }
+    var lockedViewer by remember { mutableStateOf<Pair<List<app.lelvo.core.index.GalleryEntry>, Int>?>(null) }
     val open = { p: Page -> pages = pages + p }
     val back = { pages = pages.dropLast(1) }
 
@@ -91,15 +101,28 @@ fun SettingsScreen(
         key(i, page) {
             Surface(Modifier.fillMaxSize()) {
                 when (page) {
-                    Page.BackupOptions -> BackupOptionsScreen(app.prefs, onAlbums = { open(Page.Albums) }, onRulesChanged = onBackupRulesChanged, onBack = back)
+                    Page.BackupOptions -> BackupOptionsScreen(app, onAlbums = { open(Page.Albums) }, onRulesChanged = onBackupRulesChanged, onBack = back)
                     Page.Background -> BackgroundBackupScreen(app, onBack = back)
                     Page.Albums -> AlbumPickerScreen(app, onChanged = { onBackupRulesChanged(false) }, onBack = back)
                     Page.Memories -> MemoriesSettingsScreen(app, onBack = back)
-                    Page.Pro -> ProSettingsScreen(app, onBack = back)
+                    Page.Plus -> PlusSettingsScreen(app, onBack = back)
                     Page.Storage -> StorageScreen(app, onBack = back)
+                    Page.Insights -> LibraryInsightsScreen(app, onBack = back)
+                    Page.ShareLinks -> ShareLinksScreen(app, onBack = back)
                     Page.DownloadCopy -> SecondCopyScreen(app, back)
                     Page.SaveAll -> SaveAllScreen(app, back)
                     Page.Encryption -> EncryptionScreen(app, onBack = back)
+                    Page.LockedFolderSettings -> LockedFolderSettingsScreen(
+                        app = app,
+                        onOpenLockedFolder = { open(Page.LockedFolder) },
+                        onBack = back,
+                    )
+                    Page.LockedFolder -> LockedFolderScreen(
+                        app = app,
+                        onOpen = { list, index -> lockedViewer = list to index },
+                        onBack = back,
+                        onOpenPlus = { open(Page.Plus) },
+                    )
                     Page.Logs -> LogsScreen(onBack = back)
                     Page.HelpSupport -> HelpSupportScreen(
                         onFeedback = { open(Page.Feedback(it)) },
@@ -112,6 +135,9 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+    lockedViewer?.let { (list, index) ->
+        ViewerScreen(list, index, onClose = { lockedViewer = null })
     }
     if (deleting) DeleteLibraryScreen(app, onCancel = { deleting = false }, onDeleted = { choose -> deleting = false; onLibraryDeleted(choose) })
 }
@@ -130,6 +156,8 @@ private fun Main(
     var confirmSignOut by remember { mutableStateOf(false) }
     var ttl by remember { mutableStateOf<Int?>(null) }
     var auto by remember { mutableStateOf(app.prefs.autoBackup) }
+    val isPlus by app.plus.isPlus.collectAsState()
+    val shareLinksState by app.shareLinks.state.collectAsState()
     // Read again on coming back, so a change in Backup options shows in the summary.
     val summary = remember(visible) { backupSummary(app.prefs) }
     val storage = if (visible) storageTotal(app) else "…"
@@ -189,24 +217,82 @@ private fun Main(
                     icon = R.drawable.ic_lock,
                     showChevron = true,
                 ) { open(Page.Encryption) }
+                if (PlusStore.OFFERED) {
+                    RowDivider()
+                    SettingRow(
+                        "Locked Folder",
+                        if (app.prefs.appLockEnabled) "App Lock on" else "Privacy & App Lock",
+                        icon = R.drawable.ic_lock,
+                        showChevron = true,
+                    ) { open(Page.LockedFolderSettings) }
+                }
             }
         }
 
         SettingsGroup(title = "Photos") {
             SettingRow("Memories", icon = R.drawable.ic_photo_library, showChevron = true) { open(Page.Memories) }
-            val isPro by app.pro.isPro.collectAsState()
-            if (ProStore.OFFERED) {
+            if (PlusStore.OFFERED) {
                 RowDivider()
-                SettingRow("Lelvo Pro", if (isPro) "On" else "Off", icon = R.drawable.ic_verified, pro = true, showChevron = true) { open(Page.Pro) }
+                val planLabel = app.plus.activePlanLabel()
+                val plusDetail = when {
+                    planLabel != null -> "$planLabel · Active"
+                    isPlus -> "Active"
+                    else -> "Extra tools for your library"
+                }
+                SettingRow("Lelvo Plus", plusDetail, icon = R.drawable.ic_verified, plus = !isPlus, showChevron = true) { open(Page.Plus) }
             }
             RowDivider()
             SettingRow("Storage on this phone", storage, icon = R.drawable.ic_storage, showChevron = true) { open(Page.Storage) }
+        }
+
+        var showS3Sheet by remember { mutableStateOf(false) }
+        var showWebDAVSheet by remember { mutableStateOf(false) }
+        val s3State by app.s3.state.collectAsState()
+        val webdavState by app.webdav.state.collectAsState()
+
+        if (real && PlusStore.OFFERED && (s3State.savedConfig != null || webdavState.savedConfig != null || isPlus)) {
+            SettingsGroup(title = "Custom storage") {
+                if (PlusReleaseFlags.S3_STORAGE) {
+                    SettingRow(
+                        "Cloud Storage (S3)",
+                        s3State.savedConfig?.let { "${it.preset.title} · ${it.cleanBucket}" } ?: "Not configured",
+                        icon = R.drawable.ic_cloud,
+                        showChevron = true,
+                    ) { showS3Sheet = true }
+                }
+                if (PlusReleaseFlags.WEBDAV_STORAGE) {
+                    if (PlusReleaseFlags.S3_STORAGE) RowDivider()
+                    SettingRow(
+                        "Personal Server (WebDAV)",
+                        webdavState.savedConfig?.let { "${it.preset.title} · ${it.displayHost}" } ?: "Not configured",
+                        icon = R.drawable.ic_dns,
+                        showChevron = true,
+                    ) { showWebDAVSheet = true }
+                }
+            }
+        }
+        if (showS3Sheet) {
+            S3SetupSheet(app = app, onDismiss = { showS3Sheet = false })
+        }
+        if (showWebDAVSheet) {
+            WebDAVSetupSheet(app = app, onDismiss = { showWebDAVSheet = false })
         }
 
         if (real) {
             SettingsGroup(title = "Your data", footer = "Your library is never locked in.") {
                 // Also under Backup → Tools; here so it's easy to find (owner, 2026-12-01).
                 SettingRow("Save all to this phone", icon = R.drawable.ic_photo_library, showChevron = true) { open(Page.SaveAll) }
+                if (PlusStore.OFFERED && PlusReleaseFlags.OFFLINE_TRAVEL_AND_INSIGHTS) {
+                    RowDivider()
+                    SettingRow("Library Insights", "Photos by year, size and offline travel", icon = R.drawable.ic_photo_library, showChevron = true) { open(Page.Insights) }
+                }
+                if (PlusStore.OFFERED && PlusReleaseFlags.ENCRYPTED_SHARING) {
+                    val caps = StorageCapabilities.forKind(app.library.location?.kind ?: StorageKind.Telegram)
+                    if (caps.supportsPublicShareLinks || app.drive.isAvailable || shareLinksState.activeLinks.isNotEmpty()) {
+                        RowDivider()
+                        SettingRow("Share links", icon = R.drawable.ic_cloud, plus = !isPlus, showChevron = true) { open(Page.ShareLinks) }
+                    }
+                }
                 RowDivider()
                 SettingRow("Download a copy", icon = R.drawable.ic_download, showChevron = true) { open(Page.DownloadCopy) }
             }
@@ -367,6 +453,8 @@ private fun HelpSupportScreen(
             SettingRow("Questions and answers", icon = R.drawable.ic_help, showChevron = true) { openLink(context, AppLinks.FAQ) }
         }
         SettingsGroup(title = "Community") {
+            SettingRow("Discord community", icon = R.drawable.ic_social_discord, showChevron = true) { openLink(context, AppLinks.DISCORD) }
+            RowDivider()
             SettingRow("WhatsApp community", icon = R.drawable.ic_social_whatsapp, showChevron = true) { openLink(context, AppLinks.WHATSAPP_COMMUNITY) }
             RowDivider()
             SettingRow("Telegram community", icon = R.drawable.ic_social_telegram, showChevron = true) { openLink(context, AppLinks.COMMUNITY) }
@@ -386,6 +474,7 @@ private fun HelpSupportScreen(
 private fun SettingsFooter() {
     val context = androidx.compose.ui.platform.LocalContext.current
     val socials = listOf(
+        Triple(R.drawable.ic_social_discord, "Discord", AppLinks.DISCORD),
         Triple(R.drawable.ic_social_telegram, "Telegram", AppLinks.COMMUNITY),
         Triple(R.drawable.ic_social_whatsapp, "WhatsApp", AppLinks.WHATSAPP_COMMUNITY),
         Triple(R.drawable.ic_social_instagram, "Instagram", AppLinks.INSTAGRAM),

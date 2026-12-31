@@ -32,6 +32,10 @@ and [docs/CLOUD_FORMAT.md](docs/CLOUD_FORMAT.md) before changing anything in `Sh
    [Google Play policies](https://support.google.com/googleplay/android-developer/topic/9858052), and write the result in
    its spec. The app shows only what works in that build: no disabled "coming soon" features, and no "unlimited",
    "free storage" or "never lose" in any text. No sign-in or account creation before the user reaches the app.
+9. **Decouple organization from storage and sharing.** Folders, album trees, tags and views are pure metadata layered
+   over immutable media blobs—never an encryption-key boundary, storage container or sharing permission tree. If Lelvo
+   adds servers or sharing later, keep sharing/key boundaries flat and explicit and folders as an optional metadata layer
+   so older clients degrade cleanly to a flat list without migrations (see `docs/phase2/PRIOR_ART.md`, Ente #552).
 
 ## Style
 
@@ -42,6 +46,12 @@ and [docs/CLOUD_FORMAT.md](docs/CLOUD_FORMAT.md) before changing anything in `Sh
 - UI is native to each platform: on iOS and macOS it follows Apple's own apps (Photos, Settings) with system controls,
   solid grouped forms, Dynamic Type, VoiceOver labels, and dark/light mode; on Android it follows Material 3 / Google
   Photos / native Android conventions rather than porting iOS patterns.
+- **Brand color & button tokens (iOS/macOS):** Use `DS.ColorToken.brandFill` (`#4E01F1` light / `#6E3DFF` dark) with
+  `Capsule()` for every filled primary CTA button with white text (WCAG AA contrast). Use `DS.ColorToken.brand`
+  (`#4E01F1` light / `#9B7BFF` dark) for icons, active tabs, toolbar actions, links, toggles, checkmarks, and `PlusBadge`
+  text on dark/light surfaces. Never put white text on `DS.ColorToken.brand` / `Color.accentColor` in Dark Mode, and
+  keep grouped-card row selection fills rectangular (`in: Rectangle()`) with `.clipShape(RoundedRectangle(...))` on the
+  outer card.
 - User-facing text: short sentences, plain words, no jargon, no exclamation marks. Say "your Telegram library".
 - Test hooks (launch arguments) are compiled only in Debug (`#if DEBUG`).
 

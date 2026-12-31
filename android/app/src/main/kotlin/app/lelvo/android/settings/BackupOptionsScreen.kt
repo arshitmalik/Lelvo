@@ -15,6 +15,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -35,6 +36,10 @@ import androidx.core.content.ContextCompat
 import app.lelvo.android.LelvoApp
 import app.lelvo.android.background.BackupScheduler
 import app.lelvo.android.shell.Messages
+import app.lelvo.android.ui.PlusBadge
+import app.lelvo.data.PlusFeature
+import app.lelvo.data.PlusReleaseFlags
+import app.lelvo.data.PlusStore
 import app.lelvo.data.Prefs
 import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.Dispatchers
@@ -59,9 +64,17 @@ internal fun backupSummary(prefs: Prefs): String = buildList {
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun BackupOptionsScreen(prefs: Prefs, onAlbums: () -> Unit, onRulesChanged: (rules: Boolean) -> Unit, onBack: () -> Unit) {
+internal fun BackupOptionsScreen(app: LelvoApp, onAlbums: () -> Unit, onRulesChanged: (rules: Boolean) -> Unit, onBack: () -> Unit) {
+    val prefs = app.prefs
+    val isPlus by app.plus.isPlus.collectAsState()
+    var showPlusPaywall by remember { mutableStateOf(false) }
     var media by remember { mutableStateOf(prefs.mediaFilter) }
     var screenshots by remember { mutableStateOf(prefs.includeScreenshots) }
+    var skipScreenRec by remember { mutableStateOf(prefs.skipScreenRecordings) }
+    var skipMessaging by remember { mutableStateOf(prefs.skipMessagingFolders) }
+    var quietHours by remember { mutableStateOf(prefs.quietHoursEnabled) }
+    var quietStart by remember { mutableStateOf(prefs.quietHoursStartHour) }
+    var quietEnd by remember { mutableStateOf(prefs.quietHoursEndHour) }
     var dateFrom by remember { mutableStateOf(prefs.dateFrom) }
     var wifi by remember { mutableStateOf(prefs.wifiOnly) }
     var charging by remember { mutableStateOf(prefs.chargingOnly) }
@@ -99,6 +112,46 @@ internal fun BackupOptionsScreen(prefs: Prefs, onAlbums: () -> Unit, onRulesChan
         ToggleRow("Only while charging", null, charging) { charging = it; prefs.chargingOnly = it; onRulesChanged(true) }
         BackupNotificationsSwitch(prefs)
 
+        if (PlusStore.OFFERED && PlusReleaseFlags.SELECTIVE_BACKUP) {
+            SectionDivider()
+            Row(
+                modifier = Modifier.padding(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text("Selective rules & quiet hours", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                if (!isPlus) PlusBadge()
+            }
+            ToggleRow("Skip screen recordings", "Skip screen recording videos automatically.", skipScreenRec) { on ->
+                if (on && !isPlus) {
+                    showPlusPaywall = true
+                } else {
+                    skipScreenRec = on; prefs.skipScreenRecordings = on; onRulesChanged(false)
+                }
+            }
+            ToggleRow("Skip messaging folders", "Skip WhatsApp, Telegram, Instagram, Messenger, and Snapchat folders.", skipMessaging) { on ->
+                if (on && !isPlus) {
+                    showPlusPaywall = true
+                } else {
+                    skipMessaging = on; prefs.skipMessagingFolders = on; onRulesChanged(false)
+                }
+            }
+            ToggleRow("Quiet hours", "Pause automatic uploads during quiet hours. Manual backups always run.", quietHours) { on ->
+                if (on && !isPlus) {
+                    showPlusPaywall = true
+                } else {
+                    quietHours = on; prefs.quietHoursEnabled = on; onRulesChanged(true)
+                }
+            }
+            if (quietHours) {
+                SettingRow("Pause from", "%02d:00".format(quietStart)) { picking = "quietStart" }
+                SettingRow("Resume at", "%02d:00".format(quietEnd)) { picking = "quietEnd" }
+                if (quietStart == quietEnd) {
+                    Footnote("Choose different pause and resume hours for quiet hours to take effect.")
+                }
+            }
+        }
+
         SectionDivider()
         SectionHeader("Videos")
         ToggleRow("Make fast versions of videos", null, fast) { fast = it; prefs.streamingCopies = it }
@@ -120,6 +173,12 @@ internal fun BackupOptionsScreen(prefs: Prefs, onAlbums: () -> Unit, onRulesChan
             "Play cloud videos", listOf(Prefs.VideoQuality.Automatic, Prefs.VideoQuality.Original).map { it to it.label },
             quality, { picking = null },
         ) { quality = it; prefs.videoQuality = it }
+        "quietStart" -> ChoiceDialog(
+            "Pause from", (0..23).map { it to "%02d:00".format(it) }, quietStart, { picking = null },
+        ) { quietStart = it; prefs.quietHoursStartHour = it; onRulesChanged(true) }
+        "quietEnd" -> ChoiceDialog(
+            "Resume at", (0..23).map { it to "%02d:00".format(it) }, quietEnd, { picking = null },
+        ) { quietEnd = it; prefs.quietHoursEndHour = it; onRulesChanged(true) }
         "date" -> {
             // The picker works in UTC days; the setting is the start of that day here.
             val state = rememberDatePickerState(
@@ -143,6 +202,10 @@ internal fun BackupOptionsScreen(prefs: Prefs, onAlbums: () -> Unit, onRulesChan
                 dismissButton = { TextButton(onClick = { picking = null }) { Text("Cancel") } },
             ) { DatePicker(state) }
         }
+    }
+
+    if (showPlusPaywall) {
+        PlusPaywallSheet(app = app, feature = PlusFeature.SelectiveBackup, onDismiss = { showPlusPaywall = false })
     }
 }
 

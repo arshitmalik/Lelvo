@@ -16,13 +16,16 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -58,8 +61,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -78,12 +83,17 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import app.lelvo.android.BuildConfig
 import app.lelvo.android.LelvoApp
+import app.lelvo.android.settings.PlusPaywallSheet
+import app.lelvo.data.PlusFeature
 import app.lelvo.android.R
 import app.lelvo.android.media.CloudThumbnail
 import app.lelvo.android.media.PhoneThumbnail
 import app.lelvo.android.media.VideoDecoders
 import app.lelvo.android.shell.Messages
+import app.lelvo.android.ui.PlusBadge
+import app.lelvo.android.ui.theme.tabular
 import app.lelvo.core.backup.CloudDuplicateGroup
+import app.lelvo.core.backup.SmartCleanupPolicy
 import app.lelvo.core.index.GalleryEntry
 import app.lelvo.core.support.AppLog
 import app.lelvo.core.index.ItemStatus
@@ -97,7 +107,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * Smart cleanup (iOS `DuplicatesView`): exact duplicates free; similar / screenshots / large videos need Pro.
+ * Smart cleanup (iOS `DuplicatesView`): exact duplicates free; similar / screenshots / large videos need Plus.
  * Nothing is removed without a tap; one copy of everything always stays.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -105,6 +115,7 @@ import kotlinx.coroutines.withContext
 fun DuplicatesScreen(app: LelvoApp, onBack: () -> Unit, modifier: Modifier = Modifier) {
     BackHandler(onBack = onBack)
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val service = app.duplicates
     var messages by remember { mutableStateOf<List<Long>>(emptyList()) }
@@ -117,6 +128,7 @@ fun DuplicatesScreen(app: LelvoApp, onBack: () -> Unit, modifier: Modifier = Mod
     var reload by remember { mutableIntStateOf(0) }
     var asked by remember { mutableStateOf<List<String>>(emptyList()) }
     var similar by remember { mutableStateOf<List<SimilarPhotosService.Group>>(emptyList()) }
+    var similarExtraBytes by remember { mutableStateOf(0L) }
     var similarProgress by remember { mutableStateOf<Pair<Int, Int>?>(0 to 0) }
     var similarPass by remember { mutableIntStateOf(0) }
     var chosenSimilar by remember { mutableStateOf(setOf<String>()) }
@@ -124,21 +136,35 @@ fun DuplicatesScreen(app: LelvoApp, onBack: () -> Unit, modifier: Modifier = Mod
     var smart by remember { mutableStateOf(SmartCleanupService.Report()) }
     var selectedSmart by remember { mutableStateOf(setOf<String>()) }
     var confirmSmart by remember { mutableStateOf<List<SmartCleanupService.Item>?>(null) }
+    var pendingSmartDelete by remember { mutableStateOf<List<SmartCleanupService.Item>>(emptyList()) }
     var previewVideo by remember { mutableStateOf<SmartCleanupService.Item?>(null) }
     var peekVideo by remember { mutableStateOf<SmartCleanupService.Item?>(null) }
-    val isPro by app.pro.isPro.collectAsState()
-    var openPro by remember { mutableStateOf(false) }
+    var previewPhoto by remember { mutableStateOf<SmartCleanupService.Item?>(null) }
+    var screenshotLimit by remember { mutableIntStateOf(SmartCleanupPolicy.PAGE_SIZE) }
+    var videoLimit by remember { mutableIntStateOf(SmartCleanupPolicy.PAGE_SIZE) }
+    val isPlus by app.plus.isPlus.collectAsState()
+    var openPlus by remember { mutableStateOf(false) }
 
-    // Similar photos need Lelvo Pro (exact duplicates above stay free).
-    LaunchedEffect(similarPass, isPro) {
-        if (!isPro) {
+    // Similar photos need Lelvo Plus (exact duplicates above stay free).
+    LaunchedEffect(similarPass, isPlus) {
+        if (!isPlus) {
             similar = emptyList()
+            similarExtraBytes = 0L
             similarProgress = null
             return@LaunchedEffect
         }
         similarProgress = 0 to 0
-        val found = app.similar.find { done, total -> similarProgress = done to total }
+        val found = app.similar.find(excludingLocalIds = app.lockedFolder.pendingLocalIds.value) { done, total ->
+            similarProgress = done to total
+        }
         similar = found
+        similarExtraBytes = withContext(Dispatchers.IO) {
+            val extras = found.flatMap { g -> g.entries.filter { it.id != g.best } }
+            val phoneSizes = app.backup.phone.files(extras.mapNotNull { it.asset?.localId })
+            extras.sumOf { e ->
+                e.asset?.localId?.let { phoneSizes[it]?.size } ?: e.item?.fileSize ?: 0L
+            }
+        }
         chosenSimilar = chosenSimilar intersect found.flatMap { g -> g.entries.map { it.id } }.toSet()
         similarProgress = null
     }
@@ -166,18 +192,26 @@ fun DuplicatesScreen(app: LelvoApp, onBack: () -> Unit, modifier: Modifier = Mod
     }
 
     LaunchedEffect(reload) {
+        val lockedLocal = app.lockedFolder.pendingLocalIds.value + app.store.lockedLocalIds()
         messages = service.messageDuplicates()
-        cloud = service.cloudGroups()
-        phone = service.phoneGroups()
+        cloud = service.cloudGroups(excludingLocalIds = lockedLocal)
+        phone = service.phoneGroups(excludingLocalIds = lockedLocal)
         selected = selected intersect phone.flatMap { g -> g.copies.map { it.localId } }.toSet()
         // Locked Folder photos never show in the cleanup lists: they'd be seen there without unlocking, and could be deleted.
-        smart = app.smartCleanup.scan(excluding = app.lockedFolder.pendingLocalIds.value + app.store.lockedLocalIds())
+        smart = app.smartCleanup.scan(excluding = lockedLocal)
         val smartIds = (smart.screenshots + smart.largeVideos).map { it.localId }.toSet()
         selectedSmart = selectedSmart intersect smartIds
         loading = false
     }
     val telegramExtra = cloud.sumOf { it.wastedBytes }
-    val proEstimate = smart.proBytes
+    val plusEstimate = SmartCleanupPolicy.estimatedReclaimBytes(
+        screenshotsBytes = smart.screenshotsBytes,
+        largeVideosBytes = smart.largeVideosBytes,
+        burstBytes = smart.burstBytes,
+        similarExtraBytes = similarExtraBytes,
+        isPlus = isPlus,
+        hasSimilarScan = similar.isNotEmpty(),
+    )
     val trash = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { r ->
         val ids = asked
         if (r.resultCode == Activity.RESULT_OK) scope.launch {
@@ -192,69 +226,98 @@ fun DuplicatesScreen(app: LelvoApp, onBack: () -> Unit, modifier: Modifier = Mod
         TopAppBar(title = { Text("Smart Cleanup") },
             navigationIcon = { IconButton(onClick = onBack) { Icon(painterResource(R.drawable.ic_arrow_back), "Back") } })
     }) { padding ->
-        LazyColumn(Modifier.fillMaxSize().padding(padding)) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().padding(padding),
+            contentPadding = PaddingValues(bottom = 24.dp),
+        ) {
             if (loading) item("loading") {
                 Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
             } else if (messages.isEmpty() && cloud.isEmpty() && phone.isEmpty() && similar.isEmpty() && similarProgress == null && smart.isEmpty) item("empty") {
                 Column(Modifier.fillMaxWidth().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("Looking good", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "No extra copies, screenshots pile-up or large videos stood out.",
+                        "No extra copies, screenshot clutter, or large videos found.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
-            if (telegramExtra > 0 || phone.isNotEmpty() || proEstimate > 0) item("estimate") {
+            if (telegramExtra > 0 || phone.isNotEmpty() || plusEstimate > 0) item("estimate") {
                 Header("Space you can free")
                 if (telegramExtra > 0) ListItem(
                     headlineContent = { Text("Extra copies in ${app.library.words.name}") },
-                    trailingContent = { Text(Formatter.formatShortFileSize(context, telegramExtra)) },
+                    trailingContent = { Text(Formatter.formatShortFileSize(context, telegramExtra), style = MaterialTheme.typography.bodyMedium.tabular()) },
                 )
                 if (phone.isNotEmpty()) ListItem(
                     headlineContent = { Text("Identical copies on this phone") },
-                    trailingContent = { Text("${phone.sumOf { it.copies.size }}") },
+                    trailingContent = { Text("${phone.sumOf { it.copies.size }}", style = MaterialTheme.typography.bodyMedium.tabular()) },
                 )
-                if (proEstimate > 0) ListItem(
-                    headlineContent = { Text(if (isPro) "Smart cleanup" else "About this much with Pro") },
-                    trailingContent = { Text(Formatter.formatShortFileSize(context, proEstimate)) },
+                if (plusEstimate > 0) ListItem(
+                    headlineContent = { Text(if (isPlus) "Smart cleanup" else "About this much with Plus") },
+                    trailingContent = { Text(Formatter.formatShortFileSize(context, plusEstimate), style = MaterialTheme.typography.bodyMedium.tabular()) },
                 )
-                if (!isPro && proEstimate > 0) ListItem(
+                val selectedSmartBytes = (smart.screenshots + smart.largeVideos)
+                    .filter { it.localId in selectedSmart }
+                    .sumOf { it.bytes }
+                if (isPlus && selectedSmartBytes > 0L) ListItem(
+                    headlineContent = { Text("Selected to reclaim", color = MaterialTheme.colorScheme.primary) },
+                    trailingContent = {
+                        Text(
+                            Formatter.formatShortFileSize(context, selectedSmartBytes),
+                            style = MaterialTheme.typography.bodyMedium.tabular(),
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    },
+                )
+                if (!isPlus && plusEstimate > 0) ListItem(
                     headlineContent = { Text("Unlock Smart Cleanup") },
-                    modifier = Modifier.clickable { openPro = true },
+                    modifier = Modifier.clickable { openPlus = true },
                 )
                 Note(
-                    if (isPro) "Exact copies are free. Similar shots, screenshots and large videos are included with Lelvo Pro."
-                    else "Exact copies are free. The estimate includes similar bursts, screenshots and large videos — unlock with Lelvo Pro.",
+                    if (isPlus) "Exact copies are free. Similar shots, screenshots and large videos are included with Lelvo Plus."
+                    else "Exact copies are free. The estimate includes similar bursts, screenshots and large videos. Unlock with Lelvo Plus to review and delete.",
                 )
             }
-            if (!isPro) item("proSimilar") {
+            if (!isPlus) item("plusSimilar") {
                 HorizontalDivider()
-                Header("Similar photos")
+                CleanupSectionHeader("Similar photos", showPlus = true)
                 if (smart.burstExtras > 0) ListItem(
                     headlineContent = { Text("Possible burst extras") },
-                    trailingContent = { Text("${smart.burstExtras} · ${Formatter.formatShortFileSize(context, smart.burstBytes)}") },
+                    trailingContent = { Text("${smart.burstExtras} · ${Formatter.formatShortFileSize(context, smart.burstBytes)}", style = MaterialTheme.typography.bodyMedium.tabular()) },
                 )
                 ListItem(
-                    headlineContent = { Text("Review similar photos with Pro") },
+                    headlineContent = { Text("Review similar photos with Plus") },
                     supportingContent = { Text("Bursts and near-duplicates. Exact copies above stay free.") },
-                    modifier = Modifier.clickable { openPro = true },
+                    modifier = Modifier.clickable { openPlus = true },
                 )
             }
             if (smart.screenshots.isNotEmpty()) item("screenshots") {
                 HorizontalDivider()
-                Header("Screenshots")
+                CleanupSectionHeader("Screenshots", showPlus = !isPlus)
                 ListItem(
                     headlineContent = { Text(if (smart.screenshots.size == 1) "1 item" else "${smart.screenshots.size} items") },
-                    trailingContent = { Text(Formatter.formatShortFileSize(context, smart.screenshots.sumOf { it.bytes })) },
+                    trailingContent = { Text(Formatter.formatShortFileSize(context, smart.screenshotsBytes), style = MaterialTheme.typography.bodyMedium.tabular()) },
                 )
-                if (!isPro) ListItem(
-                    headlineContent = { Text("Review with Pro") },
-                    modifier = Modifier.clickable { openPro = true },
+                if (!isPlus) ListItem(
+                    headlineContent = { Text("Review with Plus") },
+                    modifier = Modifier.clickable { openPlus = true },
                 ) else {
-                    smart.screenshots.take(40).forEach { item ->
+                    val shownScreenshots = smart.screenshots.take(screenshotLimit)
+                    shownScreenshots.forEach { item ->
                         val on = item.localId in selectedSmart
                         ListItem(
-                            headlineContent = { Text(item.subtitle) },
+                            leadingContent = {
+                                AsyncImage(
+                                    PhoneThumbnail(item.uri),
+                                    contentDescription = "Preview screenshot",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                                        .clickable { previewPhoto = item },
+                                )
+                            },
+                            headlineContent = { Text(item.subtitle, style = MaterialTheme.typography.bodyLarge.tabular()) },
                             trailingContent = {
                                 Icon(
                                     painterResource(if (on) R.drawable.ic_check_circle else R.drawable.ic_circle_outline),
@@ -262,29 +325,64 @@ fun DuplicatesScreen(app: LelvoApp, onBack: () -> Unit, modifier: Modifier = Mod
                                 )
                             },
                             modifier = Modifier.clickable {
+                                haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
                                 selectedSmart = if (on) selectedSmart - item.localId else selectedSmart + item.localId
                             },
                         )
                     }
-                    TextButton(onClick = {
-                        confirmSmart = smart.screenshots.filter { it.localId in selectedSmart }
-                    }, enabled = selectedSmart.any { id -> smart.screenshots.any { it.localId == id } }) {
-                        Text("Delete selected screenshots", color = MaterialTheme.colorScheme.error)
+                    if (smart.screenshots.size > shownScreenshots.size) {
+                        TextButton(
+                            onClick = { screenshotLimit += SmartCleanupPolicy.PAGE_SIZE },
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        ) {
+                            Text("Show more (${smart.screenshots.size - shownScreenshots.size} left)")
+                        }
+                    }
+                    val shownIds = shownScreenshots.map { it.localId }.toSet()
+                    val allScreenshotsSelected = shownIds.isNotEmpty() && shownIds.all { it in selectedSmart }
+                    val chosenScreenshots = smart.screenshots.filter { it.localId in selectedSmart }
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                        TextButton(onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                            selectedSmart = if (allScreenshotsSelected) {
+                                selectedSmart - smart.screenshots.map { it.localId }.toSet()
+                            } else {
+                                selectedSmart + shownIds
+                            }
+                        }) {
+                            Text(
+                                when {
+                                    allScreenshotsSelected -> "Deselect all"
+                                    smart.screenshots.size > shownScreenshots.size -> "Select ${shownScreenshots.size} shown"
+                                    else -> "Select all"
+                                },
+                            )
+                        }
+                        TextButton(
+                            onClick = { confirmSmart = chosenScreenshots },
+                            enabled = chosenScreenshots.isNotEmpty(),
+                        ) {
+                            Text(
+                                "Delete ${chosenScreenshots.size}",
+                                color = if (chosenScreenshots.isEmpty()) Color.Unspecified else MaterialTheme.colorScheme.error,
+                            )
+                        }
                     }
                 }
             }
             if (smart.largeVideos.isNotEmpty()) item("largeVideos") {
                 HorizontalDivider()
-                Header("Large videos")
+                CleanupSectionHeader("Large videos", showPlus = !isPlus)
                 ListItem(
                     headlineContent = { Text(if (smart.largeVideos.size == 1) "1 item" else "${smart.largeVideos.size} items") },
-                    trailingContent = { Text(Formatter.formatShortFileSize(context, smart.largeVideos.sumOf { it.bytes })) },
+                    trailingContent = { Text(Formatter.formatShortFileSize(context, smart.largeVideosBytes), style = MaterialTheme.typography.bodyMedium.tabular()) },
                 )
-                if (!isPro) ListItem(
-                    headlineContent = { Text("Review with Pro") },
-                    modifier = Modifier.clickable { openPro = true },
+                if (!isPlus) ListItem(
+                    headlineContent = { Text("Review with Plus") },
+                    modifier = Modifier.clickable { openPlus = true },
                 ) else {
-                    smart.largeVideos.take(40).forEach { item ->
+                    val shownVideos = smart.largeVideos.take(videoLimit)
+                    shownVideos.forEach { item ->
                         val on = item.localId in selectedSmart
                         ListItem(
                             leadingContent = {
@@ -321,7 +419,7 @@ fun DuplicatesScreen(app: LelvoApp, onBack: () -> Unit, modifier: Modifier = Mod
                                     }
                                 }
                             },
-                            headlineContent = { Text(item.subtitle) },
+                            headlineContent = { Text(item.subtitle, style = MaterialTheme.typography.bodyLarge.tabular()) },
                             trailingContent = {
                                 Icon(
                                     painterResource(if (on) R.drawable.ic_check_circle else R.drawable.ic_circle_outline),
@@ -329,14 +427,48 @@ fun DuplicatesScreen(app: LelvoApp, onBack: () -> Unit, modifier: Modifier = Mod
                                 )
                             },
                             modifier = Modifier.clickable {
+                                haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
                                 selectedSmart = if (on) selectedSmart - item.localId else selectedSmart + item.localId
                             },
                         )
                     }
-                    TextButton(onClick = {
-                        confirmSmart = smart.largeVideos.filter { it.localId in selectedSmart }
-                    }, enabled = selectedSmart.any { id -> smart.largeVideos.any { it.localId == id } }) {
-                        Text("Delete selected videos", color = MaterialTheme.colorScheme.error)
+                    if (smart.largeVideos.size > shownVideos.size) {
+                        TextButton(
+                            onClick = { videoLimit += SmartCleanupPolicy.PAGE_SIZE },
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        ) {
+                            Text("Show more (${smart.largeVideos.size - shownVideos.size} left)")
+                        }
+                    }
+                    val shownIds = shownVideos.map { it.localId }.toSet()
+                    val allVideosSelected = shownIds.isNotEmpty() && shownIds.all { it in selectedSmart }
+                    val chosenVideos = smart.largeVideos.filter { it.localId in selectedSmart }
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                        TextButton(onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                            selectedSmart = if (allVideosSelected) {
+                                selectedSmart - smart.largeVideos.map { it.localId }.toSet()
+                            } else {
+                                selectedSmart + shownIds
+                            }
+                        }) {
+                            Text(
+                                when {
+                                    allVideosSelected -> "Deselect all"
+                                    smart.largeVideos.size > shownVideos.size -> "Select ${shownVideos.size} shown"
+                                    else -> "Select all"
+                                },
+                            )
+                        }
+                        TextButton(
+                            onClick = { confirmSmart = chosenVideos },
+                            enabled = chosenVideos.isNotEmpty(),
+                        ) {
+                            Text(
+                                "Delete ${chosenVideos.size}",
+                                color = if (chosenVideos.isEmpty()) Color.Unspecified else MaterialTheme.colorScheme.error,
+                            )
+                        }
                     }
                 }
             }
@@ -375,13 +507,19 @@ fun DuplicatesScreen(app: LelvoApp, onBack: () -> Unit, modifier: Modifier = Mod
                     }
                 }
                 item("phoneActions") {
+                    val allPhoneCopies = phone.flatMap { g -> g.copies.map { it.localId } }.toSet()
+                    val allPhoneSelected = allPhoneCopies.isNotEmpty() && allPhoneCopies.all { it in selected }
                     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                        TextButton(onClick = { selected = phone.flatMap { g -> g.copies.map { it.localId } }.toSet() }) { Text("Select all copies") }
+                        TextButton(onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                            selected = if (allPhoneSelected) emptySet() else allPhoneCopies
+                        }) { Text(if (allPhoneSelected) "Deselect all" else "Select all copies") }
                         TextButton(
                             enabled = selected.isNotEmpty() && Build.VERSION.SDK_INT >= 30,
                             onClick = {
                                 val uris = phone.flatMap { it.copies }.filter { it.localId in selected }
                                 asked = uris.map { it.localId }
+                                app.lockedFolder.suppressNextBackgroundLock()
                                 val pi = MediaStore.createTrashRequest(context.contentResolver, uris.map { it.uri }, true)
                                 trash.launch(IntentSenderRequest.Builder(pi.intentSender).build())
                             },
@@ -418,11 +556,17 @@ fun DuplicatesScreen(app: LelvoApp, onBack: () -> Unit, modifier: Modifier = Mod
                     }
                 }
                 item("similarActions") {
+                    val safeExtras = similar.flatMap { g -> g.entries.filter { it.id != g.best && !it.notBackedUp }.map { it.id } }.toSet()
+                    val allExtrasSelected = safeExtras.isNotEmpty() && safeExtras.all { it in chosenSimilar }
                     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                         // Photos not backed up are never chosen for you: select them one by one if you mean it.
-                        TextButton(onClick = {
-                            chosenSimilar = similar.flatMap { g -> g.entries.filter { it.id != g.best && !it.notBackedUp }.map { it.id } }.toSet()
-                        }) { Text("Select extras to delete") }
+                        TextButton(
+                            enabled = safeExtras.isNotEmpty() || chosenSimilar.isNotEmpty(),
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                                chosenSimilar = if (allExtrasSelected) emptySet() else safeExtras
+                            },
+                        ) { Text(if (allExtrasSelected) "Deselect all" else "Select extras to delete") }
                         TextButton(enabled = chosenSimilar.isNotEmpty(), onClick = { confirmSimilar = true }) {
                             Text("Delete ${chosenSimilar.size}", color = if (chosenSimilar.isEmpty()) androidx.compose.ui.graphics.Color.Unspecified else MaterialTheme.colorScheme.error)
                         }
@@ -433,18 +577,50 @@ fun DuplicatesScreen(app: LelvoApp, onBack: () -> Unit, modifier: Modifier = Mod
             }
         }
     }
-    if (openPro) {
-        AlertDialog(
-            onDismissRequest = { openPro = false },
-            title = { Text("Lelvo Pro") },
-            text = { Text("Smart cleanup (similar shots, screenshots, large videos) is included with Pro. Turn on Debug unlock in Settings → Lelvo Pro while building.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    openPro = false
-                    if (BuildConfig.DEBUG) app.pro.debugUnlocked = true
-                }) { Text(if (BuildConfig.DEBUG) "Unlock for debug" else "OK") }
-            },
-            dismissButton = { TextButton(onClick = { openPro = false }) { Text("Not now") } },
+    previewPhoto?.let { item ->
+        val selectedNow = item.localId in selectedSmart
+        Dialog(
+            onDismissRequest = { previewPhoto = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                color = Color.Black,
+            ) {
+                Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(onClick = { previewPhoto = null }) { Text("Done", color = Color.White) }
+                        TextButton(onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.SegmentTick)
+                            selectedSmart = if (selectedNow) selectedSmart - item.localId else selectedSmart + item.localId
+                            previewPhoto = null
+                        }) {
+                            Text(if (selectedNow) "Keep" else "Select to delete", color = Color.White)
+                        }
+                    }
+                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        AsyncImage(
+                            model = item.uri,
+                            contentDescription = item.subtitle,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                }
+            }
+        }
+    }
+    if (openPlus) {
+        PlusPaywallSheet(
+            app = app,
+            feature = PlusFeature.SmartCleanup,
+            onDismiss = { openPlus = false },
         )
     }
     if (confirmSimilar) {
@@ -466,6 +642,7 @@ fun DuplicatesScreen(app: LelvoApp, onBack: () -> Unit, modifier: Modifier = Mod
                         Build.VERSION.SDK_INT < 30 -> Messages.show(Messages.Style.Info, "Deleting needs Android 11 or later")
                         else -> {
                             pendingSimilar = chosen
+                            app.lockedFolder.suppressNextBackgroundLock()
                             val pi = MediaStore.createTrashRequest(context.contentResolver, onPhone.map { app.photos.uri(it.asset!!) }, true)
                             trashSimilar.launch(IntentSenderRequest.Builder(pi.intentSender).build())
                         }
@@ -476,11 +653,12 @@ fun DuplicatesScreen(app: LelvoApp, onBack: () -> Unit, modifier: Modifier = Mod
         )
     }
     val trashSmart = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { r ->
-        val items = confirmSmart
-        confirmSmart = null
-        if (r.resultCode == Activity.RESULT_OK && items != null) {
-            Messages.show(Messages.Style.Success, "Moved ${items.size} to the phone's trash")
-            selectedSmart = emptySet()
+        val items = pendingSmartDelete
+        pendingSmartDelete = emptyList()
+        if (r.resultCode == Activity.RESULT_OK && items.isNotEmpty()) {
+            val label = if (items.size == 1) "1 item" else "${items.size} items"
+            Messages.show(Messages.Style.Success, "Moved $label to the phone's trash")
+            selectedSmart = selectedSmart - items.map { it.localId }.toSet()
             reload++
         }
     }
@@ -514,16 +692,19 @@ fun DuplicatesScreen(app: LelvoApp, onBack: () -> Unit, modifier: Modifier = Mod
         )
     }
     confirmSmart?.let { items ->
+        val label = if (items.size == 1) "1 item" else "${items.size} items"
         AlertDialog(
             onDismissRequest = { confirmSmart = null },
-            title = { Text("Delete ${items.size} from Photos?") },
+            title = { Text("Delete $label from Photos?") },
             text = { Text("They move to the phone's trash. ${app.library.words.YourLibrary} is not changed.") },
             confirmButton = {
                 TextButton(onClick = {
+                    confirmSmart = null
                     if (Build.VERSION.SDK_INT < 30) {
                         Messages.show(Messages.Style.Info, "Deleting needs Android 11 or later")
-                        confirmSmart = null
                     } else {
+                        pendingSmartDelete = items
+                        app.lockedFolder.suppressNextBackgroundLock()
                         val pi = MediaStore.createTrashRequest(context.contentResolver, items.map { it.uri }, true)
                         trashSmart.launch(IntentSenderRequest.Builder(pi.intentSender).build())
                     }
@@ -709,7 +890,7 @@ private fun LargeVideoPreviewDialog(
                 modifier = Modifier.fillMaxSize(),
                 color = Color.Black,
             ) {
-                Column(Modifier.fillMaxSize()) {
+                Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
                     Row(
                         Modifier
                             .fillMaxWidth()
@@ -720,7 +901,7 @@ private fun LargeVideoPreviewDialog(
                         IconButton(onClick = onDismiss) {
                             Icon(painterResource(R.drawable.ic_close), "Close", tint = Color.White)
                         }
-                        Text(item.subtitle, style = MaterialTheme.typography.titleSmall, color = Color.White)
+                        Text(item.subtitle, style = MaterialTheme.typography.titleSmall.tabular(), color = Color.White)
                         TextButton(onClick = onToggleSelect) {
                             Text(
                                 if (selected) "Selected" else "Select",
@@ -742,8 +923,8 @@ private fun LargeVideoPreviewDialog(
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .height(64.dp)
-                            .padding(horizontal = 16.dp),
+                            .heightIn(min = 64.dp)
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.End,
                     ) {
@@ -760,5 +941,17 @@ private fun LargeVideoPreviewDialog(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CleanupSectionHeader(title: String, showPlus: Boolean) {
+    Row(
+        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+        if (showPlus) PlusBadge()
     }
 }

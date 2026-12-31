@@ -58,6 +58,9 @@ class AppModel(private val app: LelvoApp) {
     /** True once Google Drive consent succeeded in this setup flow (before a Drive library is chosen/created). */
     val driveSignedIn = MutableStateFlow(false)
 
+    /** Set once S3 or WebDAV connection verified in this setup flow (before library is chosen/created). */
+    val customStorageKind = MutableStateFlow<app.lelvo.core.onboarding.StorageKind?>(null)
+
     fun finishIntro() {
         app.prefs.introFinished = true
         introFinished.value = true
@@ -78,18 +81,20 @@ class AppModel(private val app: LelvoApp) {
         scanner = app.scanner,
         relink = { app.linker.relink() },
         staging = java.io.File(app.noBackupFilesDir, "staging"),
-        beforeCreate = {
-            // Bug #10: never inherit an earlier library's or demo's backed-up rows when creating a new library.
+        afterCreate = { previousKey ->
+            // Bug #10: never inherit an earlier library's or demo's backed-up rows, and only clear once creation succeeds.
             withContext(Dispatchers.IO) {
-                app.library.location?.key?.let { app.choices.save(it, app.store) }
+                previousKey?.let { app.choices.save(it, app.store) }
                 app.store.deleteAll()
             }
+            app.reader.forgetCaches()
         },
-        beforeChoose = {
+        afterChoose = { previousKey ->
             withContext(Dispatchers.IO) {
-                app.library.location?.key?.let { app.choices.save(it, app.store) }
+                previousKey?.let { app.choices.save(it, app.store) }
                 app.store.deleteAll()
             }
+            app.reader.forgetCaches()
         },
     )
 
@@ -179,11 +184,26 @@ class AppModel(private val app: LelvoApp) {
         withContext(Dispatchers.IO) {
             app.library.location?.key?.let { app.choices.save(it, app.store) }
             app.store.deleteAll()
+            // Clear every decrypted media, thumbnail, search, and staging cache from the old library.
+            coil3.SingletonImageLoader.get(app).let { it.memoryCache?.clear(); it.diskCache?.clear() }
+            app.media.clear()
+            app.motion.clear()
+            app.search.clear()
+            app.semanticSearch.reset()
+            app.people.reset()
+            app.shareLinks.reset()
+            app.secrets.delete("drive-upload-sessions")
+            java.io.File(app.noBackupFilesDir, "drive-upload-sessions.json").delete()
+            java.io.File(app.noBackupFilesDir, "staging").deleteRecursively()
         }
+        app.reader.forgetCaches()
         app.library.switchTo(opened)
+        app.linkedDevices.reloadForCurrentLibrary()
         app.backup.clearLastSummary()
         app.lockedFolder.reloadForLibrary(opened.location.key)
         app.lockedFolder.refreshSynced(app.store)
+        app.multiCopy.reloadForCurrentLibrary()
+        app.sync.startForegroundPolling { app.linker.relink() }
     }
 
     /** Reads the whole library again (Settings → Library → Re-scan), then links what it found to this phone's photos. */
@@ -200,8 +220,11 @@ class AppModel(private val app: LelvoApp) {
     fun createdLibrary(key: RecoveryKey) {
         app.library.setupFinished = true
         app.sync.resetState()
+        app.reader.forgetCaches()
         app.backup.clearLastSummary()
         app.lockedFolder.reloadForLibrary(app.library.location?.key)
+        app.multiCopy.reloadForCurrentLibrary()
+        app.sync.startForegroundPolling { app.linker.relink() }
         pendingRecoveryKey.value = key
         scope.launch { runCatching { app.scanner.fullScan() } }
     }
@@ -218,6 +241,7 @@ class AppModel(private val app: LelvoApp) {
                 app.store.deleteAll(); app.library.forget()
             }
             librarySetup = newLibrarySetup()
+            app.multiCopy.reloadForCurrentLibrary()
             pendingRecoveryKey.value = null
             _sessionId.value++
         }
@@ -251,6 +275,7 @@ class AppModel(private val app: LelvoApp) {
         telegramSignInRequested.value = false
         driveSignInRequested.value = false
         driveSignedIn.value = false
+        customStorageKind.value = null
         librarySetup = newLibrarySetup()
         pendingRecoveryKey.value = null
         _sessionId.value++

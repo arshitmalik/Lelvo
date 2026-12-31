@@ -1,6 +1,6 @@
 package app.lelvo.android.collections
 
-import app.lelvo.data.ProStore
+import app.lelvo.data.PlusStore
 import kotlinx.coroutines.flow.conflate
 
 import app.lelvo.android.timeline.throttled
@@ -64,6 +64,7 @@ import app.lelvo.core.index.Collections
 import app.lelvo.core.index.GalleryEntry
 import app.lelvo.core.index.GalleryFilter
 import app.lelvo.data.DemoMode
+import app.lelvo.data.PlusReleaseFlags
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
@@ -105,6 +106,7 @@ sealed interface CollectionPage {
     data object Duplicates : CollectionPage
     data object SaveAll : CollectionPage
     data object Locked : CollectionPage
+    data object People : CollectionPage
 }
 
 /** Everything Collections shows, made together off the main thread. */
@@ -147,13 +149,13 @@ fun CollectionsScreen(app: LelvoApp, onOpen: (CollectionPage) -> Unit, onSetting
             .combine(memorySettings) { entries, _ -> entries }
             // New places and place names (read for search) change memories and their titles.
             .combine(app.search.revision) { entries, rev -> entries to rev }
-            .combine(app.pro.isPro) { pair, isPro -> Triple(pair.first, pair.second, isPro) }
+            .combine(app.plus.isPlus) { pair, isPlus -> Triple(pair.first, pair.second, isPlus) }
             .conflate()
-            .map { (entries, rev, isPro) ->
+            .map { (entries, rev, isPlus) ->
                 val inputs = MemoryInputs.of(entries)
-                // Themes are Lelvo Pro (#16E); On This Day / recent / trips stay free.
+                // Themes are Lelvo Plus (#16E); On This Day / recent / trips stay free.
                 val kinds = app.prefs.memoryKinds.let { k ->
-                    if (isPro) k else k - Memories.KindFilter.Themes
+                    if (isPlus) k else k - Memories.KindFilter.Themes
                 }
                 val previous = memories
                 val forced = previous != null && (previous.rev != rev || previous.kinds != kinds)
@@ -225,7 +227,19 @@ fun CollectionsScreen(app: LelvoApp, onOpen: (CollectionPage) -> Unit, onSetting
                 }
             }
             item("places") {
-                Section("Places") {
+                val isPlus by app.plus.isPlus.collectAsState()
+                val peopleState by app.people.state.collectAsState()
+                val visiblePeople = peopleState.clusters.count { !it.isHidden }
+                val showPeople = PlusStore.OFFERED && PlusReleaseFlags.PEOPLE
+                Section(if (showPeople) "People & Places" else "Places") {
+                    if (showPeople) {
+                        LinkRow(
+                            title = "People & Pets",
+                            icon = R.drawable.ic_people,
+                            count = visiblePeople.takeIf { it > 0 },
+                            plus = !isPlus,
+                        ) { onOpen(CollectionPage.People) }
+                    }
                     LinkRow("Map", R.drawable.ic_map, null) { onOpen(CollectionPage.Places(st.byId.values.toList())) }
                 }
             }
@@ -242,11 +256,19 @@ fun CollectionsScreen(app: LelvoApp, onOpen: (CollectionPage) -> Unit, onSetting
                     }
                 }
             }
-            if (hasBackup || ProStore.OFFERED) item("utilities") {
+            if (hasBackup || PlusStore.OFFERED) item("utilities") {
+                val isPlus by app.plus.isPlus.collectAsState()
+                val hideLocked by produceState(app.prefs.hideLockedFolderEntry) {
+                    app.prefs.changes().collect { value = app.prefs.hideLockedFolderEntry }
+                }
                 Section("Utilities") {
-                    if (ProStore.OFFERED) {
-                        if (hasBackup) LinkRow("Locked folder", R.drawable.ic_lock, null, pro = true) { onOpen(CollectionPage.Locked) }
-                        LinkRow("Smart Cleanup", R.drawable.ic_auto_awesome, null, pro = true) { onOpen(CollectionPage.Duplicates) }
+                    if (PlusStore.OFFERED) {
+                        if (PlusReleaseFlags.LOCKED_FOLDER && hasBackup && !hideLocked) {
+                            LinkRow("Locked Folder", R.drawable.ic_lock, null, plus = !isPlus) { onOpen(CollectionPage.Locked) }
+                        }
+                        if (PlusReleaseFlags.SMART_CLEANUP) {
+                            LinkRow("Smart Cleanup", R.drawable.ic_auto_awesome, null, plus = !isPlus) { onOpen(CollectionPage.Duplicates) }
+                        }
                     }
                     if (hasBackup) LinkRow("Recently Deleted", R.drawable.ic_delete, trashed) { onOpen(CollectionPage.RecentlyDeleted) }
                 }
@@ -402,15 +424,15 @@ internal fun Cover(entry: GalleryEntry?, app: LelvoApp, icon: Int, modifier: Mod
     }
 }
 
-/** A plain list row: icon, title, optional gold PRO pill, count. */
+/** A plain list row: icon, title, optional gold PLUS pill, count. */
 @Composable
-internal fun LinkRow(title: String, icon: Int, count: Int?, pro: Boolean = false, onClick: () -> Unit) {
+internal fun LinkRow(title: String, icon: Int, count: Int?, plus: Boolean = false, onClick: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().clickable(onClick = onClick).heightIn(min = 56.dp).padding(horizontal = 16.dp)
             .semantics(mergeDescendants = true) {
                 contentDescription = buildString {
                     append(title)
-                    if (pro) append(", Pro")
+                    if (plus) append(", Plus")
                     if (count != null) append(", $count ${if (count == 1) "item" else "items"}")
                 }
             },
@@ -418,9 +440,9 @@ internal fun LinkRow(title: String, icon: Int, count: Int?, pro: Boolean = false
     ) {
         Icon(painterResource(icon), null, tint = MaterialTheme.colorScheme.primary)
         Text(title, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false).padding(start = 24.dp))
-        if (pro) {
+        if (plus) {
             androidx.compose.foundation.layout.Spacer(Modifier.width(8.dp))
-            app.lelvo.android.ui.ProBadge()
+            app.lelvo.android.ui.PlusBadge()
         }
         androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
         if (count != null) Text(

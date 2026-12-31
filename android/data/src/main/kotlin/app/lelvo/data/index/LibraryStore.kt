@@ -156,6 +156,42 @@ class LibraryStore(private val db: IndexDatabase) {
     /** Deletes the row only while it is still queued: an upload may have started since it was read. */
     suspend fun deleteIfQueued(id: String): Boolean = dao.deleteIfQueued(id) > 0
 
+    /**
+     * Removes duplicate `queued` rows that share a `local_id` (e.g. from concurrent manual enqueues). Keeps any
+     * row with cloud parts, prefers `chosen == true` or a stored hash, and drops stray unstarted `queued` rows
+     * whose `local_id` is already `BackedUp` or `Uploading`. Returns how many duplicate rows were removed.
+     */
+    suspend fun deduplicateQueuedItems(): Int {
+        val duplicateLocalIds = dao.duplicateQueuedLocalIds()
+        if (duplicateLocalIds.isEmpty()) return 0
+        var removed = 0
+        db.withTransaction {
+            for (localId in duplicateLocalIds) {
+                val rows = dao.allWithLocalId(localId).mapNotNull(::toItem)
+                val queued = rows.filter { it.status == ItemStatus.Queued }
+                if (queued.isEmpty()) continue
+                val hasActiveOrBackedUp = rows.any { it.status == ItemStatus.BackedUp || it.status == ItemStatus.Uploading }
+                val toDelete = if (hasActiveOrBackedUp) {
+                    queued.filter { !it.hasCloudParts }
+                } else if (queued.size > 1) {
+                    val keep = queued.minWith(
+                        compareByDescending<LibraryItem> { it.hasCloudParts }
+                            .thenByDescending { it.chosen }
+                            .thenByDescending { it.sha256.isNotEmpty() }
+                            .thenBy { it.id }
+                    )
+                    queued.filter { it.id != keep.id && !it.hasCloudParts }
+                } else {
+                    emptyList()
+                }
+                for (item in toDelete) {
+                    if (dao.deleteIfQueued(item.id) > 0) removed++
+                }
+            }
+        }
+        return removed
+    }
+
     /** Reads, changes and writes one item in a transaction; nothing when it's gone. */
     suspend fun update(id: String, change: (LibraryItem) -> LibraryItem): LibraryItem? = db.withTransaction {
         val now = dao.item(id)?.let(::toItem) ?: return@withTransaction null
@@ -357,6 +393,29 @@ class LibraryStore(private val db: IndexDatabase) {
 
     suspend fun meta(key: String): String? = notes.meta(key)
     suspend fun setMeta(key: String, value: String?) = if (value == null) notes.removeMeta(key) else notes.setMeta(MetaRow(key, value))
+
+    // On-device ML Embeddings (Model-Swappable, Local Only — Step 6 & Step 10)
+
+    suspend fun embeddingStamps(modelId: String): Map<String, String> =
+        db.embeddings().stamps(modelId).associate { it.key to it.stamp }
+
+    suspend fun embeddings(modelId: String): List<SearchEmbeddingRow> =
+        db.embeddings().allForModel(modelId)
+
+    suspend fun setEmbedding(key: String, modelId: String, dims: Int, stamp: String, vector: ByteArray) =
+        db.embeddings().upsert(SearchEmbeddingRow(key = key, modelId = modelId, dims = dims, stamp = stamp, vector = vector))
+
+    suspend fun deleteEmbeddings(keys: Collection<String>) = db.withTransaction {
+        for (k in keys) db.embeddings().deleteKey(k)
+    }
+
+    suspend fun deleteEmbeddingsForModel(modelId: String) = db.embeddings().deleteModel(modelId)
+
+    suspend fun pruneEmbeddings(keepingModelIds: Set<String>) = db.withTransaction {
+        for (id in db.embeddings().modelIds()) {
+            if (id !in keepingModelIds) db.embeddings().deleteModel(id)
+        }
+    }
 
     /** Closes the underlying Room database (used by migration tests). */
     fun close() = db.close()

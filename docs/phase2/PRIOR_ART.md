@@ -116,6 +116,45 @@ stands on each. Status marks match [EDGE_CASES.md](EDGE_CASES.md): ✅ proven, �
 | Downloaded videos lost the capture date (Ente v1.3.71, iOS). | ❓ 1.19 covered photos only. |
 | Dates around daylight-saving changes (Ente v1.3.65). | ❓ Memories. |
 
+### On-device AI semantic search (Step 6, read 2026-12-26)
+
+| Project | What they do | What still hurts them |
+|---|---|---|
+| [Ente Photos](https://ente.com) | Zero-knowledge on-device CLIP ("Magic Search") + face recognition via ONNX Runtime Mobile wrapped in Rust; rewrote model graphs (fused GELUs, static batch dims) to reduce accelerator fallbacks. | Mali GPU Vulkan/WebGPU driver hangs; hardened-malloc / custom ROM (GrapheneOS) execution-provider crashes forcing slow CPU fallback; rapid thermal throttling & OOM crashes when ML indexing runs concurrently with uploads. |
+| [Apple MobileCLIP / MobileCLIP2](https://huggingface.co/apple/coreml-mobileclip) | Dual-encoder (image + text) ~11.4M + 42.4M params; official CoreML `.mlpackage` runs on Apple Neural Engine (ANE) in ~1.5–3 ms/photo with 0 MB app binary overhead. | CoreML is Apple-only; Android requires ONNX Runtime Mobile or LiteRT (~3–8.5 MB) with careful delegate fallback. |
+
+**Lelvo (Step 6):**
+- **Apple (iOS & macOS):** Native CoreML (`MobileCLIP2-S0`) directly on ANE (0 MB added to app binary) + `Accelerate`/`vDSP` vector search.
+- **Android:** ONNX Runtime Mobile (quantized `MobileCLIP2-S0` sharing the exact same 512-dim vector space) defaulting to rock-solid XNNPACK CPU with opt-in accelerator delegate — avoiding Mali GPU hangs and GrapheneOS crashes.
+- **Better than Ente on thermals & accuracy:** Always pauses during active uploads, warm thermal states, and Battery Saver; stores float16 vectors (1 KB/photo) in local SQLite/Room; combines Layer 1 (exact OCR/tags/places/dates) + Layer 2 (semantic cosine score) in `HybridSearchRanker` so exact receipts/dates stay pinned above fuzzy semantic hits.
+- **Policy guardrail (Telegram API 1.5 & Google Limited Use):** Strictly local device photos only (`PHAsset` / `MediaStore`). Never downloads cloud-only media from Telegram or Google Drive for ML. Locked Folder items are never indexed.
+
+### Encrypted share links (Step 7, read 2026-12-26)
+
+| Project | What they do | What still hurts them |
+|---|---|---|
+| [Ente Photos Public Links](https://ente.com) | Per-link 256-bit key placed in URL `#fragment` (never sent to server); optional password, expiry, download toggle, and one-tap revoke. | Web viewer memory spikes when opening large albums at once; requires Ente's own servers to host public blobs. |
+| [Mozilla Send / Tresorit Send](https://github.com/timvisee/send) | Ephemeral AES-GCM key in `#fragment`; chunked WebCrypto decryption in browser so large files never OOM. | Server-hosted blobs expire quickly and cost server egress. |
+
+**Lelvo (Step 7):**
+- **Zero-server, zero-knowledge:** Encrypted share bundles live on the user's own **Google Drive / S3 / R2** (strictly **never Telegram**, per Telegram API terms).
+- **Isolated per-link key:** Every share link generates a fresh 256-bit `shareKey` placed strictly in the URL `#fragment` (`https://lelvo.app/s/<provider>/<id>#<key>`). The user's library master key is never touched or shared.
+- **Instant revoke:** Revoking deletes the encrypted share manifest and shared objects on the user's provider.
+- **WebCrypto-native:** AES-256-GCM manifest + chunked decryption so the static zero-knowledge web viewer (`lelvo.app/s/`) works in any modern browser with zero backend servers.
+
+### S3-compatible BYO clouds: R2, B2, AWS S3, Wasabi, MinIO (Step 8, read 2026-12-26)
+
+| Project | What they do | What still hurts them |
+|---|---|---|
+| [rclone S3](https://rclone.org/s3/) | One SigV4 backend covering AWS S3, Cloudflare R2, Backblaze B2, Wasabi, MinIO, Ceph; supports path-style and virtual-hosted URLs. | Custom headers with non-ASCII chars fail on strict S3 gateways; clock skew > 15 min triggers `RequestTimeTooSkewed`; multipart ETags are not MD5. |
+| [restic S3](https://restic.readthedocs.io/en/stable/030_preparing_a_new_repo.html#amazon-s3) | Pure Go SigV4, content-addressed encrypted blobs, `ListObjectsV2`, zero server dependencies. | Users frequently misconfigure bucket region or path-style vs virtual-hosted style on R2/MinIO. |
+
+**Lelvo (Step 8):**
+- **Presets remove guesswork:** Built-in presets for **Cloudflare R2**, **Backblaze B2**, **AWS S3**, **Wasabi**, and **Custom S3 / MinIO** auto-select the right region (`auto` for R2) and path-style setting.
+- **Zero new dependencies:** Pure `AWS4-HMAC-SHA256` signer in `LelvoCore` (Swift `CryptoKit` + Kotlin `javax.crypto`) tested against AWS SigV4 test vectors.
+- **Base64-safe encrypted metadata:** Encrypted captions are Base64-encoded in `x-amz-meta-lelvo` so no S3 gateway ever rejects header characters.
+- **Strict secrets hygiene:** `accessKeyId` and `secretAccessKey` live only in Keychain / `SecretStore`, never in logs or SQLite.
+
 ### Deleting, restoring, signing back in
 
 | Lesson | Lelvo |
@@ -130,7 +169,27 @@ stands on each. Status marks match [EDGE_CASES.md](EDGE_CASES.md): ✅ proven, �
 | Log out before resetting the local database (Immich #32928). | 🧩 `AppEnvironment.reset`: engine stopped, then TDLib log out, then wipe. |
 | Server addresses in upload error logs (Immich #32550). | ✅ `AppLog` redaction (rule 4). |
 
-### Sources (read 2026-12-01)
+### Albums, folders and hierarchy (read 2026-12-29)
+
+| Lesson | Lelvo |
+|---|---|
+| Nested albums/folders marked **unplanned** after a 1-month prototype ([Ente #552](https://github.com/ente/ente/discussions/552), 271 upvotes): Ente's `Collection` couples UI organization, per-album E2E encryption keys, and multi-user sharing permissions into one flat object across server + 5 clients, so nesting requires a >1-quarter infrastructure overhaul. | ✅ Media blobs are immutable and library-keyed; nested folders are pure metadata encoded as backward-compatible breadcrumb paths (`"2017 › chicago"`) in `AlbumFolderTree` (Format 1 unchanged). iOS and macOS render the full folder tree; older clients (and Android today) degrade cleanly to readable flat names. **Rule 9 (`AGENTS.md`):** if Lelvo adds a server or sharing (Phase 8+), keep sharing/key boundaries flat and explicit and folders as an optional metadata layer so legacy clients never break. |
+
+### Dropbox & Microsoft OneDrive (Plus extra clouds, read 2026-12-30)
+
+| Project | What they do | What still hurts them |
+|---|---|---|
+| [rclone Dropbox](https://rclone.org/dropbox/) | OAuth 2 PKCE, 4 MiB block `content_hash` verification, chunked `upload_session/start` + `append_v2` + `finish` (> 150 MiB), `list_folder` paging, strict `Retry-After` on HTTP 429. | Dropbox API v2 aggressively rate-limits high concurrency (429 `too_many_requests`); network blips during `append_v2` cause `incorrect_offset` errors unless the client shifts to Dropbox's returned offset; non-ASCII characters in `Dropbox-API-Arg` headers fail with HTTP 400. |
+| [rclone OneDrive](https://rclone.org/onedrive/) | Microsoft Graph v1.0 `/me/drive/special/approot` sandbox, `createUploadSession` with 320 KiB-aligned chunks, `quickXorHash` integrity verification (Microsoft deprecated `sha1Hash` on OneDrive Personal and does not return `sha256Hash`). | Sending an `Authorization` header to a pre-authenticated `uploadUrl` fails with HTTP 401 `BadContextToken`; `DriveItem.description` is length-capped and unreliable for large captions; OneDrive for Business does not support `Files.ReadWrite.AppFolder`; delta tokens expire after ~30 days. |
+| [Cryptomator cloud-access-swift](https://github.com/cryptomator/cloud-access-swift) | One `CloudProvider` interface over Google Drive, Dropbox, and OneDrive with client-side encryption above every provider and Keychain token storage. | Personal OneDrive `approot` provisioning edge cases on brand-new accounts; short-lived `@microsoft.graph.downloadUrl` tokens expire during long streaming sessions if not refreshed on 401/403. |
+
+**Lelvo (Dropbox & OneDrive):**
+- **App Folder isolation:** Both providers request strictly App Folder scopes (Dropbox `App folder` + OneDrive `Files.ReadWrite.AppFolder` for Personal Microsoft accounts) so Lelvo only accesses `/Apps/Lelvo` and never sees other user files.
+- **Cryptographic upload verification:** `DropboxProvider` computes Dropbox's 4 MiB block `content_hash` (pure Swift `CryptoKit`) and `OneDriveProvider` computes Microsoft's 160-bit `QuickXorHash` (pure Swift, zero dependencies) — every part confirms both exact size AND hash before counting as backed up (rule 1).
+- **Crash-safe durable metadata + fast restore (`CloudFolderCatalog`):** Each uploaded `<opaque>.cg` writes an immutable `meta/<opaque>.cgm` holding the already-encrypted `CG1E`/`CGT1`/`CGM1` caption before `put()` returns (zero data loss on kill, zero parallel write races), paired with a self-healing compacted `catalog.cgc` index so restoring 10,000 photos takes ~1–2 seconds instead of 10,000 HTTP calls.
+- **Pacing & resilience:** Dropbox caps parallel uploads to 2, handles `incorrect_offset` recovery on `append_v2`, and ASCII-escapes `Dropbox-API-Arg`; OneDrive aligns upload chunks to 320 KiB multiples (10 MiB), strips `Authorization` on `uploadUrl`, and refreshes cached `@microsoft.graph.downloadUrl` links automatically on 401/403.
+
+### Sources (read 2026-12-01, updated 2026-12-30)
 
 - Immich: [releases](https://github.com/immich-app/immich/releases) (pages 1–2), [mobile backup docs](https://docs.immich.app/features/mobile-backup),
   [#4750](https://github.com/immich-app/immich/discussions/4750), [#9129](https://github.com/immich-app/immich/issues/9129),
@@ -138,7 +197,7 @@ stands on each. Status marks match [EDGE_CASES.md](EDGE_CASES.md): ✅ proven, �
   [#24380](https://github.com/immich-app/immich/issues/24380), [#32058](https://github.com/immich-app/immich/issues/32058).
 - Ente: [changelog](https://ente.com/help/photos/changelog), [backup and sync FAQ](https://github.com/ente/ente/blob/main/docs/docs/photos/faq/backup-and-sync.md),
   [troubleshooting](https://github.com/ente/ente/blob/main/docs/docs/photos/faq/troubleshooting.md), [#10851](https://github.com/ente/ente/issues/10851),
-  [#12431](https://github.com/ente/ente/issues/12431), [linter post (v0.8.13)](https://ente.com/blog/tech/importance-of-linter-rules/).
+  [#12431](https://github.com/ente/ente/issues/12431), [discussion #552](https://github.com/ente/ente/discussions/552), [linter post (v0.8.13)](https://ente.com/blog/tech/importance-of-linter-rules/).
 - Apple: [forum thread 819034](https://developer.apple.com/forums/thread/819034).
 
 Parts of the Immich release pages and the tails of Ente's two FAQ pages came back summarised, not word for word;

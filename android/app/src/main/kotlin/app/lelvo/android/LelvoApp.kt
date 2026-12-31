@@ -42,8 +42,14 @@ class LelvoApp : Application(), SingletonImageLoader.Factory {
     lateinit var store: LibraryStore private set
     lateinit var demo: DemoMode private set
     lateinit var prefs: Prefs private set
-    lateinit var pro: app.lelvo.data.ProStore private set
+    lateinit var plus: app.lelvo.data.PlusStore private set
+    lateinit var multiCopy: app.lelvo.data.MultiCopyService private set
+    lateinit var semanticSearch: app.lelvo.data.SemanticSearchService private set
+    lateinit var shareLinks: app.lelvo.data.ShareLinkService private set
+    lateinit var s3: app.lelvo.data.S3ConnectionService private set
+    lateinit var webdav: app.lelvo.data.WebDAVConnectionService private set
     lateinit var lockedFolder: app.lelvo.data.LockedFolderStore private set
+    lateinit var people: app.lelvo.data.PeopleStore private set
     lateinit var files: TdFiles private set
     lateinit var scanner: LibraryScanner private set
     lateinit var coreCheck: CoreCheck private set
@@ -66,6 +72,7 @@ class LelvoApp : Application(), SingletonImageLoader.Factory {
     lateinit var smartCleanup: app.lelvo.data.backup.SmartCleanupService private set
     lateinit var secondCopy: app.lelvo.data.backup.SecondCopyService private set
     lateinit var sync: app.lelvo.data.sync.NoteSync private set
+    lateinit var linkedDevices: app.lelvo.data.LinkedDevicesService private set
     lateinit var choices: app.lelvo.data.sync.LibraryChoices private set
     /** Monotonic start time of `onCreate`, for cold-start timing logs across devices. */
     var processStartMs: Long = 0L
@@ -112,8 +119,17 @@ class LelvoApp : Application(), SingletonImageLoader.Factory {
             )
         }
         telegram = TdClient(config, secrets.telegramDatabaseKeys())
-        drive = app.lelvo.data.storage.DriveBridgeFactory.create(this, noBackupFilesDir)
-        library = LibraryService(this, telegram, secrets, drive)
+        drive = app.lelvo.data.storage.DriveBridgeFactory.create(this, noBackupFilesDir, secrets)
+        s3 = app.lelvo.data.S3ConnectionService(this)
+        webdav = app.lelvo.data.WebDAVConnectionService(this)
+        library = LibraryService(
+            this,
+            telegram,
+            secrets,
+            drive,
+            s3Provider = { s3.provider() },
+            webdavProvider = { webdav.provider() },
+        )
         // Nothing talks to Telegram before a Telegram library is set up (D-008, bug #2).
         if (library.isConfigured && library.usesTelegram) telegram.start()
         val tStorage = android.os.SystemClock.elapsedRealtime()
@@ -123,8 +139,11 @@ class LelvoApp : Application(), SingletonImageLoader.Factory {
         prefs = Prefs(this)
         // A run that never wrote its record was ended with the process (Android's kill, a force stop): count it.
         prefs.recordKilledRuns().takeIf { it > 0 }?.let { AppLog.info("Backup runs ended with the last process: $it") }
-        pro = app.lelvo.data.ProStore(this)
-        lockedFolder = app.lelvo.data.LockedFolderStore(this).also { it.reloadForLibrary(library.location?.key) }
+        plus = app.lelvo.data.PlusStore(this, isDebugBuild = BuildConfig.DEBUG)
+        lockedFolder = app.lelvo.data.LockedFolderStore(this).also {
+            it.reloadForLibrary(library.location?.key)
+            it.initAppLock(prefs.appLockEnabled)
+        }
         files = TdFiles(telegram)
         uploads = app.lelvo.telegram.TdUploads(telegram, files)
         val pacer = app.lelvo.data.storage.TelegramUploadPacer(
@@ -138,33 +157,80 @@ class LelvoApp : Application(), SingletonImageLoader.Factory {
             library = library,
             pacer = pacer,
             drive = drive,
+            s3Provider = { s3.provider() },
+            webdavProvider = { webdav.provider() },
             // Bug #9: one COUNT query; if the index can't say, assume it had items so an empty listing never wipes it.
             hadItems = { kotlinx.coroutines.runBlocking { runCatching { store.hasBackedUpOrTrashed() }.getOrDefault(true) } },
         )
+        multiCopy = app.lelvo.data.MultiCopyService(
+            this,
+            library,
+            store,
+            plus,
+            drive,
+            s3Provider = { s3.provider() },
+            webdavProvider = { webdav.provider() },
+        ) { storage.current() }
+        semanticSearch = app.lelvo.data.SemanticSearchService(this, store, plus)
+        shareLinks = app.lelvo.data.ShareLinkService(this, plus, drive)
+        linkedDevices = app.lelvo.data.LinkedDevicesService(
+            context = this,
+            library = library,
+            storage = storage,
+            appVersion = BuildConfig.VERSION_NAME,
+            onRevokedCurrentDevice = {
+                kotlinx.coroutines.MainScope().launch {
+                    app.lelvo.android.shell.Messages.show(
+                        app.lelvo.android.shell.Messages.Style.Failure,
+                        "Signed out",
+                        "This device was removed from your library.",
+                    )
+                    model.reset()
+                }
+            },
+        )
+        library.onLibraryUnlocked = { loc -> linkedDevices.recordLocalUnlock(loc) }
         scanner = LibraryScanner(files, library, store, telegram, storage).also { scanner ->
             scanner.onMetaApplied = {
                 kotlinx.coroutines.MainScope().launch(Dispatchers.IO) {
                     lockedFolder.refreshSynced(store)
                 }
             }
+            scanner.onDeviceObjectsScanned = { objs, full, loc, key ->
+                linkedDevices.ingest(objs, full, loc, key)
+            }
             scanner.follow()
         }
+        linkedDevices.reloadForCurrentLibrary()
         kotlinx.coroutines.MainScope().launch(Dispatchers.IO) {
             lockedFolder.refreshSynced(store)
         }
         coreCheck = CoreCheck(files, library, scanner, store)
         photos = app.lelvo.data.media.PhotoAccess(this)
+        people = app.lelvo.data.PeopleStore(this, photos, store, plus, lockedFolder)
         linker = app.lelvo.data.media.PhotoLinker(store, photos)
         reader = app.lelvo.data.media.MediaReader(files, library, telegram, storage)
         media = app.lelvo.data.media.CloudMedia(this, reader, prefs)
+        lockedFolder.onSessionLocked = {
+            io.launch { media.clearLockedCache() }
+            SingletonImageLoader.get(this).memoryCache?.clear()
+        }
+        lockedFolder.onItemsLocked = { ids ->
+            io.launch { media.evictAll(ids) }
+            SingletonImageLoader.get(this).memoryCache?.clear()
+        }
         positions = app.lelvo.data.media.PlaybackPositions(this)
-        saver = app.lelvo.data.media.PhoneSaver(this, reader, store)
+        saver = app.lelvo.data.media.PhoneSaver(this, reader, store) { photos.notifyChanged() }
         details = app.lelvo.data.media.MediaDetailsReader(this)
         motion = app.lelvo.data.media.MotionVideos(this)
         search = app.lelvo.data.search.SearchService(this, store, photos)
-        backup = app.lelvo.data.backup.BackupEngine(this, store, library, scanner, uploads, storage, photos, linker, prefs, reader)
+        backup = app.lelvo.data.backup.BackupEngine(this, store, library, scanner, uploads, storage, photos, linker, prefs, reader) {
+            plus.isPlus.value
+        }
+        backup.onUploaded = { multiCopy.triggerAutoMirrorIfNeeded() }
         search.isBackupRunning = { backup.isRunning }
-        freeUpSpace = app.lelvo.data.backup.FreeUpSpaceService(store, scanner, storage, backup.phone)
+        search.pendingLockedIds = { lockedFolder.pendingLocalIds.value }
+        freeUpSpace = app.lelvo.data.backup.FreeUpSpaceService(store, scanner, storage, backup.phone, multiCopy)
         duplicates = app.lelvo.data.backup.Duplicates(store, scanner, storage, backup.phone)
         similar = app.lelvo.data.backup.SimilarPhotosService(this, store, photos, media)
         smartCleanup = app.lelvo.data.backup.SmartCleanupService(this)
@@ -178,13 +244,23 @@ class LelvoApp : Application(), SingletonImageLoader.Factory {
             }
         }
         model = AppModel(this)
-        // Shared cloud photos from the last run (Copy's stay: the clipboard may still point at them).
-        Thread { java.io.File(cacheDir, "Share").deleteRecursively() }.start()
+        // Shared cloud photos and any leftover locked-session temp files from the last run go immediately;
+        // stale Copy / Saving / SecondCopy scratch files older than 24 h are pruned on launch.
+        io.launch {
+            java.io.File(cacheDir, "Share").deleteRecursively()
+            java.io.File(cacheDir, "LockedSession").deleteRecursively()
+            val cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000
+            listOf("Copy", "Saving", "SecondCopy").forEach { name ->
+                java.io.File(cacheDir, name).listFiles()?.forEach { child ->
+                    if (child.lastModified() < cutoff) child.deleteRecursively()
+                }
+            }
+        }
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityStarted(activity: android.app.Activity) {
                 // Lelvo comes to the front (iOS scene `.active`): follow the other devices, send what's waiting.
                 if (startedActivities++ == 0) {
-                    lockedFolder.noteBecameActive()
+                    lockedFolder.noteBecameActive(appLockEnabled = prefs.appLockEnabled)
                     if (library.setupFinished) {
                         sync.onOpen { linker.relink() }
                         sync.startForegroundPolling { linker.relink() }
@@ -195,9 +271,12 @@ class LelvoApp : Application(), SingletonImageLoader.Factory {
             override fun onActivityStopped(activity: android.app.Activity) {
                 startedActivities = maxOf(0, startedActivities - 1)
                 // To the background (iOS `.background`): Ente-style grace; changes go now, not after the pacing.
-                if (startedActivities == 0) {
+                // Rotating the device recreates the Activity without leaving the app — never re-lock mid-rotation.
+                if (startedActivities == 0 && !activity.isChangingConfigurations) {
                     sync.stopForegroundPolling()
-                    lockedFolder.noteEnteredBackground()
+                    lockedFolder.noteEnteredBackground(appLockEnabled = prefs.appLockEnabled)
+                    semanticSearch.stopIndexing()
+                    people.stopScanning()
                     sync.onBackground()
                     // No handler on this scope: a throw from the index would end the process, so it is caught here.
                     if (library.setupFinished) io.launch {
@@ -260,6 +339,7 @@ class LelvoApp : Application(), SingletonImageLoader.Factory {
         // Waiting changes get a moment (iOS `sendBeforeLeaving`); after a sign out the photos stay normal backups on
         // the other devices, which keeps data.
         if (!keepingChoices) sync.sendBeforeLeaving()
+        linkedDevices.removeCurrentDeviceBeforeLeaving()
         sync.resetState()
         BackupScheduler.cancelAll(this)
         backup.stopForSwitch()
@@ -277,18 +357,31 @@ class LelvoApp : Application(), SingletonImageLoader.Factory {
             if (keepingChoices && key != null) choices.save(key, store) else if (!keepingChoices) choices.removeAll()
             store.deleteAll()
             library.forget()
+            linkedDevices.reloadForCurrentLibrary()
             prefs.reset()
             SingletonImageLoader.get(this@LelvoApp).let { it.memoryCache?.clear(); it.diskCache?.clear() }
             media.clear()
             motion.clear()
             search.clear()
+            semanticSearch.reset()
+            people.reset()
+            shareLinks.reset()
+            s3.clear()
+            webdav.clear()
             app.lelvo.android.search.forgetSearchIndex()
             app.lelvo.android.collections.forgetCollectionsCache()
             positions.clear()
-            // Remove any leftover plaintext share/copy/staging files, Locked Folder prefs, and Drive upload sessions.
-            listOf("Share", "Copy", "backup", "Downloading").forEach { java.io.File(cacheDir, it).deleteRecursively() }
+            // Remove any leftover plaintext share/copy/staging files, Locked Folder prefs, MultiCopy ledgers, and Drive upload sessions.
+            listOf(
+                "Share", "SafeShare", "SafeShareSrc", "Copy", "backup", "Downloading",
+                "Saving", "SecondCopy", "notes", "staging", "header-staging", "LockedSession",
+            ).forEach { java.io.File(cacheDir, it).deleteRecursively() }
+            java.io.File(noBackupFilesDir, "staging").deleteRecursively()
             getSharedPreferences("locked_folder", MODE_PRIVATE).edit().clear().apply()
             lockedFolder.reloadForLibrary(null as String?)
+            lockedFolder.initAppLock(false)
+            multiCopy.resetAllLocalData()
+            secrets.delete("drive-upload-sessions")
             java.io.File(noBackupFilesDir, "drive-upload-sessions.json").delete()
         }
         AppLog.info("Reset finished")
@@ -323,6 +416,7 @@ class LelvoApp : Application(), SingletonImageLoader.Factory {
         }
         if (level >= TRIM_MEMORY_BACKGROUND) {
             SingletonImageLoader.get(this).memoryCache?.clear()
+            semanticSearch.trimMemory()
         }
     }
 
@@ -330,6 +424,7 @@ class LelvoApp : Application(), SingletonImageLoader.Factory {
         super.onLowMemory()
         app.lelvo.android.timeline.ThumbHashPlaceholder.trim()
         SingletonImageLoader.get(this).memoryCache?.clear()
+        semanticSearch.trimMemory()
     }
 
     /** Signed-in account name as Settings shows it (Google display name for Drive, Telegram name for Telegram). */

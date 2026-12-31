@@ -41,11 +41,41 @@ final class BackupStatsModel: ObservableObject {
         let candidates: [String]
     }
 
+    /// Snapshot of backup-filter prefs so unrelated UserDefaults writes (e.g. `lastBackupAt` ticks during backup)
+    /// never throw away the 27k-photo `photoSnapshot` and trigger full PhotoKit scans mid-upload.
+    private struct FilterPrefsKey: Equatable {
+        let includeScreenshots: Bool
+        let skipScreenRecordings: Bool
+        let skipMessagingFolders: Bool
+        let includeHidden: Bool
+        let backupVideos: Bool
+        let mediaFilter: Prefs.MediaFilter
+        let albumMode: Prefs.AlbumMode
+        let albumIds: Set<String>
+        let dateFrom: Date?
+
+        static var current: Self {
+            Self(
+                includeScreenshots: Prefs.includeScreenshots,
+                skipScreenRecordings: Prefs.skipScreenRecordings,
+                skipMessagingFolders: Prefs.skipMessagingFolders,
+                includeHidden: Prefs.includeHidden,
+                backupVideos: Prefs.backupVideos,
+                mediaFilter: Prefs.mediaFilter,
+                albumMode: Prefs.albumMode,
+                albumIds: Prefs.albumIds,
+                dateFrom: Prefs.dateFrom
+            )
+        }
+    }
+
+    private var lastFilterPrefs = FilterPrefsKey.current
+
     init() {
         observers.append(NotificationCenter.default.addObserver(forName: LibraryStore.didChange, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.scheduleRefresh() }
         })
-        for name in [Notification.Name.photoLibraryChanged, PhotoAvailability.didChange, UserDefaults.didChangeNotification] {
+        for name in [Notification.Name.photoLibraryChanged, PhotoAvailability.didChange] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
                     guard let self else { return }
@@ -54,12 +84,23 @@ final class BackupStatsModel: ObservableObject {
                 }
             })
         }
+        observers.append(NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                let now = FilterPrefsKey.current
+                guard now != self.lastFilterPrefs else { return }
+                self.lastFilterPrefs = now
+                self.photoSnapshot = nil
+                self.photoSnapshotGeneration &+= 1
+            }
+        })
     }
 
-    /// The store changes constantly during a backup; recount at most every 2 s, every 5 s on a large library.
+    /// The store changes constantly during a backup; recount at most every 2 s, or every 5–10 s on large libraries.
     func scheduleRefresh() {
         guard pendingRefresh == nil else { return }
-        let seconds: UInt64 = lastTotal > 10_000 ? 5 : 2
+        let running = BackupActivity.shared.isRunning
+        let seconds: UInt64 = lastTotal > 10_000 ? (running ? 10 : 5) : (running ? 3 : 2)
         pendingRefresh = Task {
             try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
             pendingRefresh = nil
@@ -81,18 +122,29 @@ final class BackupStatsModel: ObservableObject {
         let env = AppEnvironment.shared
         let cachedSnapshot = self.photoSnapshot
         let snapshotGen = self.photoSnapshotGeneration
-        Task.detached {
-            // Photos deleted in the Photos app while queued would otherwise count as left to back up.
-            env.engine.dropDeletedQueuedItems()
+        let backupRunning = BackupActivity.shared.isRunning
+        let cachedRemoved = self.removedFromBackup
+        Task.detached(priority: .utility) {
+            // Only scan PhotoKit for deleted queued items when idle: running this every few seconds during a
+            // 25k-item backup decodes tens of thousands of SQLite rows and hammers `photosd` XPC.
+            if !backupRunning {
+                env.engine.dropDeletedQueuedItems()
+            }
             let counts = (try? env.store.counts()) ?? [:]
-            let queued = ((try? env.store.items(status: .queued)) ?? []) + ((try? env.store.items(status: .uploading)) ?? [])
+            let queuedCount = (counts[.queued] ?? 0) + (counts[.uploading] ?? 0)
+            // Fast path during large active backups: avoid decoding 25k full queued `MediaItem` structs on every
+            // stats tick; the full exact recount runs automatically the moment the backup stops.
+            let fastLargeQueue = backupRunning && queuedCount > 500
+            let queued: [MediaItem] = fastLargeQueue
+                ? []
+                : (((try? env.store.items(status: .queued)) ?? []) + ((try? env.store.items(status: .uploading)) ?? []))
             let failedItems = (try? env.store.items(status: .failed)) ?? []
             let ignored = (try? env.store.ignoredAmong(failedItems)) ?? []
             let skippedCount = (try? env.store.ignoredAssetCount()) ?? 0
             let autoBackup = Prefs.autoBackup
             // Ids only: decoding every backed-up item here every few seconds kept a large library busy during a backup.
             let all = (try? env.store.localIdentifiers(status: .backedUp)) ?? []
-            var onDevice = 0, cloudOnly = 0, removed = 0, backedUpCount = counts[.backedUp] ?? 0
+            var onDevice = 0, cloudOnly = 0, removed = cachedRemoved, backedUpCount = counts[.backedUp] ?? 0
             var work: BackupCounts
             var nextSnapshot = cachedSnapshot
             if DemoMode.isActive {
@@ -108,20 +160,33 @@ final class BackupStatsModel: ObservableObject {
                 if let cachedSnapshot {
                     snapshot = cachedSnapshot
                 } else {
-                    let assets = env.photos.fetchAllAssets()
-                    var allIds = Set<String>()
-                    allIds.reserveCapacity(assets.count)
-                    assets.enumerateObjects { a, _, _ in allIds.insert(a.localIdentifier) }
-                    let candidates = env.photos.backupCandidates().map(\.localIdentifier)
-                    snapshot = PhotoSnapshot(onDevice: assets.count, allIds: allIds, candidates: candidates)
+                    snapshot = autoreleasepool {
+                        let assets = env.photos.fetchAllAssets()
+                        var allIds = Set<String>()
+                        allIds.reserveCapacity(assets.count)
+                        assets.enumerateObjects { a, _, _ in allIds.insert(a.localIdentifier) }
+                        let candidates = env.photos.backupCandidates().map(\.localIdentifier)
+                        return PhotoSnapshot(onDevice: assets.count, allIds: allIds, candidates: candidates)
+                    }
                     nextSnapshot = snapshot
                 }
                 onDevice = snapshot.onDevice
-                work = BackupCounts.compute(queued: queued, failed: failedItems, candidates: snapshot.candidates,
-                                            known: (try? env.store.knownLocalIdentifiers()) ?? [],
-                                            offBackup: (try? env.store.offBackupLocalIdentifiers()) ?? [], autoBackup: autoBackup, ignored: ignored)
+                if fastLargeQueue {
+                    var fast = BackupCounts.compute(queued: [], failed: failedItems, candidates: snapshot.candidates,
+                                                    known: (try? env.store.knownLocalIdentifiers()) ?? [],
+                                                    offBackup: (try? env.store.offBackupLocalIdentifiers()) ?? [],
+                                                    autoBackup: autoBackup, ignored: ignored)
+                    fast.activeQueue = queuedCount
+                    work = fast
+                } else {
+                    work = BackupCounts.compute(queued: queued, failed: failedItems, candidates: snapshot.candidates,
+                                                known: (try? env.store.knownLocalIdentifiers()) ?? [],
+                                                offBackup: (try? env.store.offBackupLocalIdentifiers()) ?? [], autoBackup: autoBackup, ignored: ignored)
+                }
                 cloudOnly = all.filter { $0.map { !snapshot.allIds.contains($0) } ?? true }.count
-                removed = RemovedFromBackupModel.photos().count
+                if !backupRunning {
+                    removed = RemovedFromBackupModel.photos().count
+                }
             } else {
                 nextSnapshot = nil
                 work = BackupCounts.compute(queued: queued, failed: failedItems, candidates: [], known: [], offBackup: [], autoBackup: autoBackup, ignored: ignored)
@@ -160,6 +225,8 @@ struct BackupDashboardView: View {
     @EnvironmentObject private var activity: BackupActivity
     @EnvironmentObject private var app: AppModel
     @StateObject private var stats = BackupStatsModel()
+    @ObservedObject private var plus = PlusStore.shared
+    @ObservedObject private var multiCopy = MultiCopyService.shared
     @State private var runJustEnded = false
     @State private var pinnedLaneKey: String?
     @AppStorage(Prefs.Key.wifiOnly) private var wifiOnly = true
@@ -172,6 +239,41 @@ struct BackupDashboardView: View {
     @AppStorage(Prefs.Key.howBackupWorksShown) private var howBackupWorksShown = false
     private var firstFullBackupDone: Bool { firstFullBackupAt > 0 }
     @State private var showAutomationGuide = false
+    @State private var showMultiCopyPaywall = false
+    @State private var showMultiCopyAdd = false
+
+    private var secondCopyRemaining: Int {
+        guard PlusStore.offered && PlusReleaseFlags.multiCopy && multiCopy.hasActiveSecondCopy else { return 0 }
+        return max(stats.backedUp - min(multiCopy.verifiedSecondaryItemCount, stats.backedUp), 0)
+    }
+
+    private var primaryNeedsWork: Bool {
+        activity.isRunning || activity.isStarting || stats.pending > 0 || stats.notQueued > 0 || stats.retryable > 0
+            || activity.lastSummary?.error != nil
+    }
+
+    private var isSecondCopyHeroActive: Bool {
+        !primaryNeedsWork && PlusStore.offered && PlusReleaseFlags.multiCopy && multiCopy.hasActiveSecondCopy
+    }
+
+    private var isSecondCopyRunningHero: Bool {
+        // Always show Step 2's live progress whenever it is actively running and Step 1 is idle,
+        // even if a new photo was taken mid-copy or an older primary pause error is still present.
+        !activity.isRunning && !activity.isStarting
+            && PlusStore.offered && PlusReleaseFlags.multiCopy && multiCopy.hasActiveSecondCopy
+            && multiCopy.isRepairing
+    }
+
+    private var isSecondCopyStartingHero: Bool {
+        !activity.isRunning && !activity.isStarting
+            && PlusStore.offered && PlusReleaseFlags.multiCopy && multiCopy.hasActiveSecondCopy
+            && !multiCopy.isRepairing && (multiCopy.isStartingCopy || multiCopy.isAuditing)
+    }
+
+    private var isSecondCopyPendingHero: Bool {
+        isSecondCopyHeroActive && !multiCopy.isRepairing && !multiCopy.isStartingCopy && !multiCopy.isAuditing
+            && secondCopyRemaining > 0 && multiCopy.secondaryDestination?.state == .active
+    }
     @State private var showHowBackupWorks = false
     #if os(iOS)
     @State private var dimmedMode = false
@@ -247,8 +349,12 @@ struct BackupDashboardView: View {
                         switch cause {
                         case .sessionEnded:
                             PrimaryActionButton(title: label, symbol: "person.crop.circle.badge.exclamationmark", style: .prominent) {
-                                // Drive: sign in to Google again, never a reset (that would remove this library here).
-                                if AppEnvironment.shared.usesTelegram { app.reset(keepingChoices: true) } else { GoogleReconnect.start() }
+                                switch AppEnvironment.shared.library.location?.kind {
+                                case .drive: GoogleReconnect.start()
+                                case .dropbox: DropboxReconnect.start()
+                                case .onedrive: OneDriveReconnect.start()
+                                default: app.reset(keepingChoices: true)
+                                }
                             }
                             .listRowSeparator(.hidden)
                         case .channelUnavailable:
@@ -262,7 +368,7 @@ struct BackupDashboardView: View {
                                 .foregroundStyle(.white)
                                 .frame(maxWidth: .infinity)
                                 .frame(minHeight: 48)
-                                .background(DS.ColorToken.brand, in: Capsule())
+                                .background(DS.ColorToken.brandFill, in: Capsule())
                             }
                             .listRowSeparator(.hidden)
                         case .deviceStorageFull, .storageFull:
@@ -274,6 +380,9 @@ struct BackupDashboardView: View {
                             PrimaryActionButton(title: "Pause backup", symbol: "pause.fill", style: .destructive) {
                                 debugLog("UI tap: Pause backup")
                                 AppEnvironment.shared.engine.pause()
+                                if multiCopy.isRepairing {
+                                    multiCopy.stopMirroring(userInitiated: true)
+                                }
                                 ToastCenter.shared.show(.info, "Pausing the backup")
                             }
                             #if os(iOS)
@@ -302,6 +411,40 @@ struct BackupDashboardView: View {
                     } else if activity.isStarting {
                         PrimaryActionButton(title: "Starting backup…", style: .prominent, busy: true) {}
                             .listRowSeparator(.hidden)
+                    } else if isSecondCopyRunningHero {
+                        HStack(spacing: 10) {
+                            PrimaryActionButton(title: "Pause copying", symbol: "pause.fill", style: .destructive) {
+                                debugLog("UI tap: Pause copying")
+                                Haptics.selection()
+                                multiCopy.stopMirroring(userInitiated: true)
+                                ToastCenter.shared.show(.info, "Pausing second copy")
+                            }
+                            #if os(iOS)
+                            Button {
+                                dimmedMode = true
+                            } label: {
+                                Image(systemName: "moon.zzz.fill")
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 48, height: 48)
+                                    .background(DS.ColorToken.surfaceSubtle, in: Circle())
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Dim screen while copying")
+                            .help("Dim screen while copying")
+                            #endif
+                        }
+                        .listRowSeparator(.hidden)
+                        if multiCopy.secondaryDestination?.location.kind == .telegram {
+                            Text("Telegram’s free tier uploads at about 1 MB/s, so large videos take a little longer.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .listRowSeparator(.hidden)
+                        }
+                    } else if isSecondCopyStartingHero {
+                        PrimaryActionButton(title: "Starting copy…", style: .prominent, busy: true) {}
+                            .listRowSeparator(.hidden)
                     } else if stats.pending > 0 || stats.notQueued > 0 {
                         let hasStopAction = activity.lastSummary?.stopCause?.actionLabel(for: StorageWords.current.kind) != nil
                         PrimaryActionButton(
@@ -329,81 +472,69 @@ struct BackupDashboardView: View {
                             }
                         }
                         .listRowSeparator(.hidden)
+                    } else if isSecondCopyPendingHero {
+                        PrimaryActionButton(
+                            title: multiCopy.isPausedByUser ? "Resume copying" : "Copy to \(multiCopy.secondaryProviderName)",
+                            symbol: "arrow.triangle.2.circlepath",
+                            style: .prominent
+                        ) {
+                            Haptics.start()
+                            Task { await multiCopy.startMirroringNow() }
+                        }
+                        .listRowSeparator(.hidden)
+                        if multiCopy.isPausedByUser {
+                            Label("Paused. Copying won't resume until you tap Resume copying.", systemImage: "pause.circle")
+                                .font(.footnote).foregroundStyle(.orange)
+                        }
                     }
                     if activity.isRunning && activity.total > 0 {
-                        ProgressView(value: Double(activity.done), total: Double(max(activity.total, 1))) {
-                            let doneLabel = Text("\(activity.done) of \(activity.total) done")
-                                .font(.subheadline.monospacedDigit())
-                                .contentTransition(.numericText())
-                                .motion(Motion.standard, value: activity.done)
-                                .lineLimit(1)
-                            let statusLabel: Text = if let shortEta = activity.shortOverallTimeLeft {
-                                Text(shortEta).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                            } else if activity.isLongRun {
-                                Text(activity.longRunLabel).font(.caption).foregroundStyle(.secondary)
-                            } else if activity.isEstimatingTime {
-                                Text("Estimating…").font(.caption).foregroundStyle(.secondary)
-                            } else {
-                                Text("\(activity.remaining) left").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                            }
-                            ViewThatFits(in: .horizontal) {
-                                HStack(spacing: 8) {
-                                    doneLabel
-                                    Spacer(minLength: 4)
-                                    statusLabel.lineLimit(1)
-                                }
-                                VStack(alignment: .leading, spacing: 2) {
-                                    doneLabel
-                                    statusLabel
-                                }
-                            }
+                        liveProgressBlock(
+                            done: activity.done,
+                            total: activity.total,
+                            remaining: activity.remaining,
+                            doneWord: "done",
+                            shortEta: activity.shortOverallTimeLeft,
+                            isLongRun: activity.isLongRun,
+                            longRunLabel: activity.longRunLabel,
+                            isEstimating: activity.isEstimatingTime,
+                            videosWaitingForWiFi: activity.videosWaitingForWiFi,
+                            notice: activity.notice,
+                            failedCount: activity.failed,
+                            lanes: activity.lanes,
+                            secondsLeft: activity.secondsLeft,
+                            moreVerb: "uploading"
+                        )
+                        if PlusStore.offered && PlusReleaseFlags.multiCopy && multiCopy.hasActiveSecondCopy && multiCopy.isRepairing,
+                           let secondary = multiCopy.secondaryDestination {
+                            parallelSecondCopyStrip(secondary)
                         }
-                        if activity.videosWaitingForWiFi > 0 {
-                            Label("\(activity.videosWaitingForWiFi) video\(activity.videosWaitingForWiFi == 1 ? "" : "s") waiting for Wi-Fi", systemImage: "wifi")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        if let notice = activity.notice {
-                            Label(notice, systemImage: "hourglass").font(.caption).foregroundStyle(.orange)
-                        }
-                        if activity.failed > 0 {
-                            Text("\(activity.failed) failed in this run (see Failed below)").font(.caption).foregroundStyle(.red)
-                        }
-                        if let lead = Self.leadLane(from: activity.lanes, preferred: pinnedLaneKey) {
-                            let lane = lead.value
-                            let others = activity.lanes.count - 1
-                            VStack(alignment: .leading, spacing: 5) {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "arrow.up.circle").foregroundStyle(.tint)
-                                    Text(lane.name).lineLimit(1).truncationMode(.middle)
-                                    Spacer()
-                                    if lane.total > 0 {
-                                        if lane.sent >= lane.total {
-                                            Text("Finishing…").font(.caption).foregroundStyle(.secondary)
-                                        } else {
-                                            Text("\(Format.bytes(lane.sent)) of \(Format.bytes(lane.total))")
-                                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                                        }
-                                    } else {
-                                        Text("Preparing…").font(.caption).foregroundStyle(.secondary)
-                                    }
-                                }
-                                .font(.footnote)
-                                ProgressView(value: lane.total > 0 ? Double(min(lane.sent, lane.total)) : 0,
-                                             total: Double(max(lane.total, 1)))
-                                    .animation(.linear(duration: 0.25), value: lane.sent)
-                                let leftText = activity.secondsLeft[lead.key].flatMap { $0 >= 20 ? Format.timeLeft($0) : nil }
-                                let moreText = others > 0 ? "+\(others) more uploading" : nil
-                                let subline = [moreText, leftText].compactMap { $0 }.joined(separator: " · ")
-                                if !subline.isEmpty {
-                                    Text(subline).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                                }
-                            }
-                            .onChange(of: lead.key) { _, newKey in pinnedLaneKey = newKey }
-                            .onAppear { pinnedLaneKey = lead.key }
-                        }
+                    } else if isSecondCopyRunningHero {
+                        let confirmed = min(multiCopy.verifiedSecondaryItemCount, stats.backedUp)
+                        liveProgressBlock(
+                            done: confirmed,
+                            total: max(stats.backedUp, 1),
+                            remaining: secondCopyRemaining,
+                            doneWord: "copied",
+                            shortEta: multiCopy.shortOverallTimeLeft,
+                            isLongRun: multiCopy.isLongRun,
+                            longRunLabel: multiCopy.longRunLabel,
+                            isEstimating: multiCopy.isEstimatingTime,
+                            videosWaitingForWiFi: multiCopy.videosWaitingForWiFi,
+                            notice: multiCopy.notice,
+                            failedCount: multiCopy.failedInRun,
+                            lanes: multiCopy.lanes,
+                            secondsLeft: multiCopy.secondsLeft,
+                            moreVerb: "copying"
+                        )
                     }
-                    if headerState == .running || headerState == .pending {
-                        if let message = activity.message, !(activity.isRunning && activity.total > 0), !(paused && !activity.isRunning) {
+                    if headerState == .running || headerState == .pending || isSecondCopyRunningHero || isSecondCopyStartingHero || isSecondCopyPendingHero {
+                        if isSecondCopyRunningHero || isSecondCopyStartingHero || isSecondCopyPendingHero {
+                            if let msg = multiCopy.errorMessage ?? (isSecondCopyStartingHero ? "Checking copies…" : nil) {
+                                Text(msg)
+                                    .font(.footnote)
+                                    .foregroundStyle(multiCopy.errorMessage != nil ? DS.ColorToken.destructive : .secondary)
+                            }
+                        } else if let message = activity.message, !(activity.isRunning && activity.total > 0), !(paused && !activity.isRunning) {
                             Text(message).font(.footnote).foregroundStyle(.secondary)
                         }
                         if wifiOnly || chargingOnly {
@@ -415,12 +546,12 @@ struct BackupDashboardView: View {
                 }
 
                 #if os(iOS)
-                // Gradual revelation: only show while a backup is actively running so the idle Backup tab stays calm.
-                if activity.isRunning || activity.isStarting {
+                // Gradual revelation: show while either primary backup or second-copy mirroring is actively running.
+                if activity.isRunning || activity.isStarting || multiCopy.isRepairing || multiCopy.isStartingCopy {
                     Section {
                         Toggle("Keep \(Device.name) awake", isOn: $keepAwake)
                     } footer: {
-                        Text(keepAwake ? "Only while Lelvo is open and backing up." : "Your \(Device.name) may lock and pause the backup.")
+                        Text(keepAwake ? "Only while Lelvo is open and transferring." : "Your \(Device.name) may lock and pause the transfer.")
                     }
                 }
                 #endif
@@ -464,30 +595,42 @@ struct BackupDashboardView: View {
                     }
                 }
 
+                if PlusStore.offered && PlusReleaseFlags.multiCopy {
+                    MultiCopySectionView(
+                        backedUpCount: stats.backedUp,
+                        showPaywall: $showMultiCopyPaywall,
+                        showAddSecondCopy: $showMultiCopyAdd
+                    )
+                }
+
                 Section("Tools") {
                     NavigationLink { FreeUpSpaceView() } label: {
-                        ToolLabel("Free up space", "Remove backed-up photos from this \(Device.name)", symbol: "internaldrive", tint: DS.ColorToken.brand)
+                        HStack(spacing: DS.Spacing.xs) {
+                            ToolLabel("Free up space", "Remove backed-up photos from this \(Device.name)", symbol: "internaldrive", tint: .secondary)
+                            if PlusStore.offered && PlusReleaseFlags.freeUpSpace && !plus.isPlus { PlusBadge() }
+                        }
+                    }
+                    if PlusStore.offered && PlusReleaseFlags.smartCleanup {
+                        NavigationLink { DuplicatesView() } label: {
+                            HStack(spacing: DS.Spacing.xs) {
+                                ToolLabel("Smart Cleanup", "Similar shots, screenshots, large videos and more", symbol: "wand.and.stars", tint: .secondary)
+                                if !plus.isPlus { PlusBadge() }
+                            }
+                        }
                     }
                     NavigationLink { SaveAllToPhotosView() } label: {
-                        ToolLabel("Save all to Photos", "Download \(StorageWords.current.yourLibrary) here", symbol: "square.and.arrow.down.on.square", tint: .teal)
+                        ToolLabel("Save all to Photos", "Download \(StorageWords.current.yourLibrary) here", symbol: "square.and.arrow.down.on.square", tint: .secondary)
                     }
                     NavigationLink { ImportSourcesView() } label: {
-                        ToolLabel("Import", "From a folder, drive or Google Photos", symbol: "photo.stack", tint: DS.ColorToken.attention)
+                        ToolLabel("Import", "From a folder, drive or Google Photos", symbol: "photo.stack", tint: .secondary)
                     }
                     #if os(iOS)
-                    NavigationLink { AutomaticBackupExplainerView() } label: {
-                        ToolLabel("Automatic backup", "Back up without opening Lelvo", symbol: "bolt.fill", tint: DS.ColorToken.verified)
+                    if !autoBackup {
+                        NavigationLink { AutomaticBackupExplainerView() } label: {
+                            ToolLabel("Automatic backup", "Back up without opening Lelvo", symbol: "bolt.fill", tint: .secondary)
+                        }
                     }
                     #endif
-                    Button {
-                        Task {
-                            await LibraryRescan.run()
-                            stats.refresh()
-                        }
-                    } label: {
-                        ToolLabel("Re-scan \(StorageWords.current.theLibrary)", "Rebuild this list from \(StorageWords.current.yourLibrary)", symbol: "arrow.triangle.2.circlepath", tint: .gray)
-                    }
-                    .foregroundStyle(.primary)
                 }
             }
             .navigationTitle("Backup")
@@ -509,12 +652,18 @@ struct BackupDashboardView: View {
                     .presentationDetents([.large])
                     #endif
             }
+            .sheet(isPresented: $showMultiCopyPaywall) {
+                PlusPaywallView(context: .multiCopy)
+            }
+            .sheet(isPresented: $showMultiCopyAdd) {
+                AddSecondCopySheet()
+            }
             .navigationDestination(isPresented: $app.showFreeUpSpace) { FreeUpSpaceView() }
             #if os(iOS)
             .navigationDestination(isPresented: $showAutomationGuide) { AutomaticBackupExplainerView() }
             .sheet(isPresented: $showNudge) { AutoBackupNudgeSheet(backedUp: stats.backedUp) }
             .fullScreenCover(isPresented: $dimmedMode) {
-                DimmedBackupOverlay(activity: activity) { dimmedMode = false }
+                DimmedBackupOverlay(activity: activity, multiCopy: multiCopy, totalBackedUp: stats.backedUp) { dimmedMode = false }
             }
             #endif
             .refreshable { stats.refresh() }
@@ -564,32 +713,80 @@ struct BackupDashboardView: View {
             ? (activity.total > 0 ? activity.remaining : (stats.pending > 0 ? stats.pending : stats.notQueued))
             : (stats.pending > 0 ? stats.pending : stats.notQueued)
         let state = headerState
+        let hasTwoClouds = PlusStore.offered && PlusReleaseFlags.multiCopy && multiCopy.hasActiveSecondCopy
+        let secondCopyActive = isSecondCopyHeroActive
+        let secondCopyCopying = isSecondCopyRunningHero || isSecondCopyStartingHero
+        let secondCopyPending = isSecondCopyPendingHero
+        let bothSynced = state == .complete && secondCopyActive && secondCopyRemaining == 0
+
         let title: String
-        switch state {
-        case .loading:
-            title = "Checking your photos…"
-        case .complete where stats.loaded && stats.onDevice == 0:
-            // Nothing in Photos at all: "complete" would claim photos are safe that don't exist.
-            title = "No photos on this \(Device.name)"
-        case .complete:
-            title = "Backup complete"
-        case .completeWithFailures:
-            title = stats.failureWords.failedHeadline(storage: StorageWords.current)
-        case .stopped:
-            title = "Backup stopped"
-        case .running, .pending:
-            let unit = state == .running && activity.videosWaitingForWiFi > 0
-                ? (left == 1 ? "photo" : "photos")
-                : (left == 1 ? "item" : "items")
-            title = "\(left) \(unit) left to back up"
-        case .notBackedUp:
-            title = "\(stats.notQueued) item\(stats.notQueued == 1 ? "" : "s") not in the cloud"
+        if secondCopyCopying {
+            let unit = multiCopy.videosWaitingForWiFi > 0
+                ? (secondCopyRemaining == 1 ? "photo" : "photos")
+                : (secondCopyRemaining == 1 ? "item" : "items")
+            title = "\(secondCopyRemaining.formatted()) \(unit) left for \(multiCopy.secondaryProviderName)"
+        } else if secondCopyPending {
+            title = "\(secondCopyRemaining.formatted()) \(secondCopyRemaining == 1 ? "item" : "items") left for \(multiCopy.secondaryProviderName)"
+        } else {
+            switch state {
+            case .loading:
+                title = "Checking your photos…"
+            case .complete where stats.loaded && stats.onDevice == 0:
+                // Nothing in Photos at all: "complete" would claim photos are safe that don't exist.
+                title = "No photos on this \(Device.name)"
+            case .complete:
+                title = "Backup complete"
+            case .completeWithFailures:
+                title = stats.failureWords.failedHeadline(storage: StorageWords.current)
+            case .stopped:
+                title = "Backup stopped"
+            case .running, .pending:
+                let unit = state == .running && activity.videosWaitingForWiFi > 0
+                    ? (left == 1 ? "photo" : "photos")
+                    : (left == 1 ? "item" : "items")
+                title = "\(left) \(unit) left to back up"
+            case .notBackedUp:
+                title = "\(stats.notQueued) item\(stats.notQueued == 1 ? "" : "s") not in the cloud"
+            }
         }
-        let mark: CatchingMark.Status = switch state {
-        case .complete: .complete
-        case .completeWithFailures, .stopped: .attention
-        case .running: .working
-        case .loading, .pending, .notBackedUp: .idle
+        let mark: CatchingMark.Status = if secondCopyCopying {
+            .working
+        } else if secondCopyPending {
+            .idle
+        } else {
+            switch state {
+            case .complete: .complete
+            case .completeWithFailures, .stopped: .attention
+            case .running: .working
+            case .loading, .pending, .notBackedUp: .idle
+            }
+        }
+        let subtitle: String = if secondCopyCopying {
+            "\(StorageWords.current.name) is backed up · Copying remaining files to \(multiCopy.secondaryProviderName)"
+        } else if secondCopyPending {
+            "\(StorageWords.current.name) is backed up. Copy remaining items to \(multiCopy.secondaryProviderName)."
+        } else if state == .complete && stats.loaded && stats.onDevice == 0 {
+            "New photos and videos go to \(StorageWords.current.yourLibrary) as you add them."
+        } else if bothSynced {
+            "Verified on \(StorageWords.current.name) and \(multiCopy.secondaryProviderName)"
+        } else if state == .complete {
+            stats.removedFromBackup > 0
+                ? "Everything else on this \(Device.name) is backed up. \(Self.removedLine(stats.removedFromBackup, device: Device.name))"
+                : "Everything on this \(Device.name) is backed up"
+        } else if state == .stopped {
+            activity.lastSummary?.error ?? ""
+        } else if state == .notBackedUp {
+            hasTwoClouds
+                ? "Uploads to \(StorageWords.current.name) and copies encrypted files to \(multiCopy.secondaryProviderName) in parallel."
+                : "Back up now uploads them all, or select items in Photos."
+        } else if state == .running && hasTwoClouds {
+            multiCopy.isRepairing
+                ? "Uploading to \(StorageWords.current.name) · Copying to \(multiCopy.secondaryProviderName) in parallel"
+                : "Uploading to \(StorageWords.current.name) · \(multiCopy.secondaryProviderName) copies automatically"
+        } else {
+            hasTwoClouds
+                ? "Uploads to \(StorageWords.current.name) and copies to \(multiCopy.secondaryProviderName)"
+                : "To \(StorageWords.current.yourLibrary)"
         }
         return VStack(spacing: 8) {
             CatchingMark(status: mark)
@@ -600,21 +797,13 @@ struct BackupDashboardView: View {
                 .multilineTextAlignment(.center)
                 .contentTransition(.numericText())
                 .motion(Motion.standard, value: title)
-            // Photos deleted from the library on another device stay here and aren't sent again. Say so: "Everything else"
-            // alone read like a bug next to their crossed-out cloud badges in the grid.
-            Text(state == .complete && stats.loaded && stats.onDevice == 0
-                    ? "New photos and videos go to \(StorageWords.current.yourLibrary) as you add them."
-                 : state == .complete ? (stats.removedFromBackup > 0
-                    ? "Everything else on this \(Device.name) is backed up. \(Self.removedLine(stats.removedFromBackup, device: Device.name))"
-                    : "Everything on this \(Device.name) is backed up")
-                 : state == .stopped ? (activity.lastSummary?.error ?? "")
-                 : state == .notBackedUp ? "Back up now uploads them all, or select items in Photos."
-                 : "To \(StorageWords.current.yourLibrary)")
+            Text(subtitle)
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-            if state != .running, let last = UserDefaults.standard.object(forKey: Prefs.Key.lastBackupAt) as? Date {
+            if state != .running && !secondCopyCopying,
+               let last = UserDefaults.standard.object(forKey: Prefs.Key.lastBackupAt) as? Date {
                 Text("Last upload \(Format.relative(last))").font(.caption).foregroundStyle(.tertiary)
                     .padding(.top, 2)
             }
@@ -622,6 +811,139 @@ struct BackupDashboardView: View {
         .frame(maxWidth: .infinity)
         .padding(.vertical, 8)
         .accessibilityElement(children: .combine)
+    }
+
+    /// Compact live second-copy bar shown inside the hero card while primary upload and second-copy mirroring run in parallel.
+    @ViewBuilder
+    private func parallelSecondCopyStrip(_ secondary: CopyDestination) -> some View {
+        let confirmed = min(multiCopy.verifiedSecondaryItemCount, max(stats.backedUp, multiCopy.verifiedSecondaryItemCount))
+        let targetTotal = max(stats.backedUp, confirmed, 1)
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Image(systemName: MultiCopyCopy.icon(for: secondary.location))
+                    .foregroundStyle(.secondary)
+                Text("\(secondary.displayName) copy")
+                    .fontWeight(.medium)
+                Spacer()
+                Text("\(confirmed.formatted()) of \(targetTotal.formatted()) copied")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .contentTransition(.numericText())
+            }
+            .font(.footnote)
+            ProgressView(value: Double(confirmed), total: Double(targetTotal))
+                .tint(DS.ColorToken.brand)
+            if let lead = Self.leadLane(from: multiCopy.lanes, preferred: nil) {
+                let lane = lead.value
+                let detail: String = if lane.total > 0 && lane.sent < lane.total {
+                    "Copying \(lane.name) · \(Format.bytes(lane.sent)) of \(Format.bytes(lane.total))"
+                } else {
+                    "Copying \(lane.name)…"
+                }
+                Text(detail)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    /// Unified live progress + ETA + per-file lane UI shared identically by Step 1 (primary backup) and Step 2 (second copy).
+    @ViewBuilder
+    private func liveProgressBlock(
+        done: Int,
+        total: Int,
+        remaining: Int,
+        doneWord: String,
+        shortEta: String?,
+        isLongRun: Bool,
+        longRunLabel: String,
+        isEstimating: Bool,
+        videosWaitingForWiFi: Int,
+        notice: String?,
+        failedCount: Int,
+        lanes: [String: BackupActivity.LaneProgress],
+        secondsLeft: [String: Int],
+        moreVerb: String
+    ) -> some View {
+        ProgressView(value: Double(done), total: Double(max(total, 1))) {
+            let doneLabel = Text("\(done.formatted()) of \(total.formatted()) \(doneWord)")
+                .font(.subheadline.monospacedDigit())
+                .contentTransition(.numericText())
+                .motion(Motion.standard, value: done)
+                .lineLimit(1)
+            let statusLabel: Text = if let shortEta {
+                Text(shortEta).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            } else if isLongRun {
+                Text(longRunLabel).font(.caption).foregroundStyle(.secondary)
+            } else if isEstimating {
+                Text("Estimating…").font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text("\(remaining.formatted()) left").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    doneLabel
+                    Spacer(minLength: 4)
+                    statusLabel.lineLimit(1)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    doneLabel
+                    statusLabel
+                }
+            }
+        }
+        .tint(DS.ColorToken.brand)
+        if videosWaitingForWiFi > 0 {
+            Label("\(videosWaitingForWiFi) video\(videosWaitingForWiFi == 1 ? "" : "s") waiting for Wi-Fi", systemImage: "wifi")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        if let notice {
+            Label(notice, systemImage: "hourglass").font(.caption).foregroundStyle(.orange)
+        }
+        if failedCount > 0 {
+            Text(moreVerb == "uploading"
+                 ? "\(failedCount) failed in this run (see Failed below)"
+                 : "\(failedCount) \(failedCount == 1 ? "item" : "items") couldn't be copied yet and will retry")
+                .font(.caption).foregroundStyle(.red)
+        }
+        if let lead = Self.leadLane(from: lanes, preferred: pinnedLaneKey) {
+            let lane = lead.value
+            let others = lanes.count - 1
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.up.circle").foregroundStyle(.tint)
+                    Text(lane.name).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    if lane.total > 0 {
+                        if lane.sent >= lane.total {
+                            Text("Finishing…").font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Text("\(Format.bytes(lane.sent)) of \(Format.bytes(lane.total))")
+                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text(lane.stage == "downloading" ? "Downloading…" : "Preparing…")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .font(.footnote)
+                ProgressView(value: lane.total > 0 ? Double(min(lane.sent, lane.total)) : 0,
+                             total: Double(max(lane.total, 1)))
+                    .tint(DS.ColorToken.brand)
+                    .animation(.linear(duration: 0.25), value: lane.sent)
+                let leftText = secondsLeft[lead.key].flatMap { $0 >= 20 ? Format.timeLeft($0) : nil }
+                let moreText = others > 0 ? "+\(others) more \(moreVerb)" : nil
+                let subline = [moreText, leftText].compactMap { $0 }.joined(separator: " · ")
+                if !subline.isEmpty {
+                    Text(subline).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+            }
+            .onChange(of: lead.key) { _, newKey in pinnedLaneKey = newKey }
+            .onAppear { pinnedLaneKey = lead.key }
+        }
     }
 
     /// Picks the most actively progressing upload with sticky hysteresis: stays on the current lane while it is still
@@ -911,10 +1233,10 @@ struct FailedThumbnail: View {
     }
 }
 
-/// Smart cleanup: exact duplicates (free), plus similar / screenshots / large videos / blurry (Lelvo Pro).
+/// Smart cleanup: exact duplicates (free), plus similar / screenshots / large videos / blurry (Lelvo Plus).
 /// Shows estimated space before pay. Free Up Space stays a separate free tool. Nothing deletes without a tap.
 struct DuplicatesView: View {
-    @ObservedObject private var pro = ProStore.shared
+    @ObservedObject private var plus = PlusStore.shared
     @State private var messageDuplicates: [Int64] = []
     @State private var cloudGroups: [BackupEngine.CloudDuplicateGroup] = []
     @State private var phoneGroups: [BackupEngine.PhoneDuplicateGroup] = []
@@ -929,63 +1251,85 @@ struct DuplicatesView: View {
     @State private var similarProgress: (done: Int, total: Int)?
     @State private var selectedSimilar = Set<String>()
     @State private var confirmSimilar = false
-    @State private var showProPaywall = false
+    @State private var showPlusPaywall = false
     @State private var smart = SmartCleanupService.Report()
     @State private var selectedSmart = Set<String>()
     @State private var confirmSmart: SmartBucket?
     @State private var previewVideo: SmartCleanupService.Item?
+    @State private var previewPhoto: SmartCleanupService.Item?
+    @State private var bucketLimits: [SmartBucket: Int] = [:]
     private var env: AppEnvironment { AppEnvironment.shared }
 
     private enum SmartBucket: String, Identifiable {
         case screenshots, largeVideos, blurry
         var id: String { rawValue }
-        var title: String {
+        func noun(count: Int) -> String {
             switch self {
-            case .screenshots: return "screenshots"
-            case .largeVideos: return "large videos"
-            case .blurry: return "low-quality photos"
+            case .screenshots: return count == 1 ? "screenshot" : "screenshots"
+            case .largeVideos: return count == 1 ? "large video" : "large videos"
+            case .blurry: return count == 1 ? "low-quality photo" : "low-quality photos"
             }
         }
     }
 
-    /// Rough space sitting in exact Telegram extras (what we can count without opening every similar group).
+    /// Rough space sitting in exact cloud extras (what we can count without opening every similar group).
     private var telegramExtraBytes: Int64 {
         cloudGroups.reduce(0) { $0 + $1.wastedBytes }
     }
 
-    /// Pro teaser: screenshots + large videos + blurry + burst estimate (or real similar extras once scanned).
-    private var proEstimateBytes: Int64 {
-        // Read in the view body: no PhotoKit here, only numbers worked out when the lists arrived.
-        let similarBytes: Int64 = pro.isPro && !similar.isEmpty ? similarExtraBytes : smart.burstBytes
-        return smart.screenshots.reduce(0) { $0 + $1.bytes }
-            + smart.largeVideos.reduce(0) { $0 + $1.bytes }
-            + smart.blurry.reduce(0) { $0 + $1.bytes }
-            + similarBytes
+    /// Plus teaser: screenshots + large videos + blurry + burst estimate (or real similar extras once scanned).
+    private var plusEstimateBytes: Int64 {
+        SmartCleanupPolicy.estimatedReclaimBytes(
+            screenshotsBytes: smart.screenshotsBytes,
+            largeVideosBytes: smart.largeVideosBytes,
+            blurryBytes: smart.blurryBytes,
+            burstBytes: smart.burstBytes,
+            similarExtraBytes: similarExtraBytes,
+            isPlus: plus.isPlus,
+            hasSimilarScan: !similar.isEmpty
+        )
+    }
+
+    /// Live bytes currently selected across Smart Cleanup categories.
+    private var selectedSmartBytes: Int64 {
+        let all = smart.screenshots + smart.largeVideos + smart.blurry
+        return all.filter { selectedSmart.contains($0.id) }.reduce(0) { $0 + $1.bytes }
     }
 
     var body: some View {
         Form {
-            if telegramExtraBytes > 0 || !phoneGroups.isEmpty || proEstimateBytes > 0 || !smart.isEmpty {
+            if telegramExtraBytes > 0 || !phoneGroups.isEmpty || plusEstimateBytes > 0 || !smart.isEmpty {
                 Section {
                     if telegramExtraBytes > 0 {
-                        LabeledContent("Extra copies in \(StorageWords.current.name)", value: Format.bytes(telegramExtraBytes))
+                        LabeledContent("Extra copies in \(StorageWords.current.name)") {
+                            Text(Format.bytes(telegramExtraBytes)).monospacedDigit()
+                        }
                     }
                     if !phoneGroups.isEmpty {
-                        LabeledContent("Identical copies on this \(Device.name)", value: "\(phoneGroups.flatMap(\.copies).count)")
+                        LabeledContent("Identical copies on this \(Device.name)") {
+                            Text("\(phoneGroups.flatMap(\.copies).count.formatted())").monospacedDigit()
+                        }
                     }
-                    if proEstimateBytes > 0 {
-                        LabeledContent(pro.isPro ? "Smart cleanup" : "About this much with Pro",
-                                       value: Format.bytes(proEstimateBytes))
+                    if plusEstimateBytes > 0 {
+                        LabeledContent(plus.isPlus ? "Smart cleanup" : "About this much with Plus") {
+                            Text(Format.bytes(plusEstimateBytes)).monospacedDigit()
+                        }
                     }
-                    if !pro.isPro, proEstimateBytes > 0 {
-                        Button { showProPaywall = true } label: {
-                            Label("Unlock Smart Cleanup", systemImage: "star.fill")
+                    if plus.isPlus && selectedSmartBytes > 0 {
+                        LabeledContent("Selected to reclaim") {
+                            Text(Format.bytes(selectedSmartBytes)).monospacedDigit().fontWeight(.semibold)
+                        }
+                        .foregroundStyle(DS.ColorToken.brand)
+                    }
+                    if !plus.isPlus, plusEstimateBytes > 0 {
+                        Button { showPlusPaywall = true } label: {
+                            Label("Unlock Smart Cleanup", systemImage: "sparkles")
                         }
                     }
                 } header: { Text("Space you can free") } footer: {
-                    Text(pro.isPro
-                         ? "Exact copies are free. Similar shots, screenshots, large videos and low-quality photos are included with Lelvo Pro."
-                         : "Exact copies are free. The estimate above includes similar bursts, screenshots, large videos and low-quality photos — unlock with Lelvo Pro to review and delete.")
+                    Text(plus.isPlus
+                         ? "Exact copies are free. Similar shots, screenshots, large videos and low-quality photos are included with Lelvo Plus."
+                         : "Exact copies are free. The estimate above includes similar bursts, screenshots, large videos and low-quality photos. Unlock with Lelvo Plus to review and delete.")
                 }
             }
 
@@ -1023,7 +1367,9 @@ struct DuplicatesView: View {
                                     if let original = g.original {
                                         DuplicateThumb(item: g.item, localIdentifier: original, size: 72)
                                             .overlay(alignment: .bottomLeading) {
-                                                Text("Kept").font(.caption2.bold()).padding(4).background(.black.opacity(0.6), in: Capsule()).padding(4)
+                                                Text("Kept").font(.caption2.bold()).foregroundStyle(.white)
+                                                    .padding(.horizontal, 6).padding(.vertical, 3)
+                                                    .background(.black.opacity(0.65), in: Capsule()).padding(4)
                                             }
                                     }
                                     ForEach(g.copies, id: \.self) { copy in
@@ -1034,6 +1380,7 @@ struct DuplicatesView: View {
                                                     .foregroundStyle(selected ? Color.accentColor : .white).padding(4)
                                             }
                                             .onTapGesture {
+                                                Haptics.selection()
                                                 if selected { selectedCopies.remove(copy) } else { selectedCopies.insert(copy) }
                                             }
                                     }
@@ -1042,8 +1389,13 @@ struct DuplicatesView: View {
                         }
                         .padding(.vertical, 4)
                     }
+                    let allPhoneCopies = Set(phoneGroups.flatMap(\.copies))
+                    let allPhoneSelected = !allPhoneCopies.isEmpty && allPhoneCopies.isSubset(of: selectedCopies)
                     HStack {
-                        Button("Select all copies") { selectedCopies = Set(phoneGroups.flatMap(\.copies)) }
+                        Button(allPhoneSelected ? "Deselect all" : "Select all copies") {
+                            Haptics.selection()
+                            selectedCopies = allPhoneSelected ? [] : allPhoneCopies
+                        }
                         Spacer()
                         Button(role: .destructive) { deletePhoneCopies() } label: { Text("Delete \(selectedCopies.count) from \(Device.name)") }
                             .disabled(selectedCopies.isEmpty)
@@ -1066,7 +1418,7 @@ struct DuplicatesView: View {
             } else if messageDuplicates.isEmpty && cloudGroups.isEmpty && phoneGroups.isEmpty
                         && similar.isEmpty && similarProgress == nil && smart.isEmpty {
                 EmptyStateView(systemImage: "checkmark.circle", title: "Looking Good",
-                               message: "No extra copies, screenshots pile-up, large videos or low-quality shots stood out.")
+                               message: "No extra copies, screenshot clutter, large videos, or low-quality photos found.")
             }
         }
         .navigationTitle("Smart Cleanup")
@@ -1074,7 +1426,7 @@ struct DuplicatesView: View {
         .overlay {
             if let busy { ProgressView(busy).padding(20).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16)) }
         }
-        .sheet(isPresented: $showProPaywall) { ProPaywallView() }
+        .sheet(isPresented: $showPlusPaywall) { PlusPaywallView(context: .smartCleanup) }
         .sheet(item: $previewVideo) { item in
             SmartVideoPreviewSheet(
                 item: item,
@@ -1086,27 +1438,48 @@ struct DuplicatesView: View {
                 )
             )
         }
+        .sheet(item: $previewPhoto) { item in
+            SmartPhotoPreviewSheet(
+                item: item,
+                isSelected: Binding(
+                    get: { selectedSmart.contains(item.id) },
+                    set: { on in
+                        if on { selectedSmart.insert(item.id) } else { selectedSmart.remove(item.id) }
+                    }
+                )
+            )
+        }
         .task { await load() }
-        .task(id: pro.isPro) { if pro.isPro { await findSimilar() } else { similar = []; similarProgress = nil } }
+        .task(id: plus.isPlus) { if plus.isPlus { await findSimilar() } else { similar = []; similarProgress = nil } }
         .refreshable {
             await load()
-            if pro.isPro { await findSimilar() }
+            if plus.isPlus { await findSimilar() }
         }
         .alert(item: $alert) { a in Alert(title: Text(a.title), message: Text(a.message)) }
-        .alert("Delete \(selectedSimilar.count) similar photos?", isPresented: $confirmSimilar) {
+        .alert(
+            selectedSimilar.count == 1 ? "Delete 1 similar photo?" : "Delete \(selectedSimilar.count.formatted()) similar photos?",
+            isPresented: $confirmSimilar
+        ) {
             Button("Cancel", role: .cancel) {}
             Button("Delete", role: .destructive) { deleteSimilar() }
         } message: {
             let chosen = similar.flatMap(\.entries).filter { selectedSimilar.contains($0.id) }
             let unsafe = chosen.filter { $0.asset != nil && $0.item?.status != .backedUp }.count
             Text(unsafe > 0
-                 ? "\(unsafe) of these are not backed up yet and are lost once Recently Deleted in Photos is emptied."
+                 ? "\(unsafe) of these \(unsafe == 1 ? "is" : "are") not backed up yet and \(unsafe == 1 ? "is" : "are") lost once Recently Deleted in Photos is emptied."
                  : "Photos on this \(Device.name) go to Recently Deleted in Photos; photos only in \(StorageWords.current.yourLibrary) go to Recently Deleted in Lelvo.")
         }
-        .alert("Delete \(selectedIds(in: confirmSmart).count) \(confirmSmart?.title ?? "items") from Photos?", isPresented: Binding(
-            get: { confirmSmart != nil },
-            set: { if !$0 { confirmSmart = nil } }
-        )) {
+        .alert(
+            {
+                let ids = selectedIds(in: confirmSmart)
+                let noun = confirmSmart?.noun(count: ids.count) ?? (ids.count == 1 ? "item" : "items")
+                return "Delete \(ids.count.formatted()) \(noun) from Photos?"
+            }(),
+            isPresented: Binding(
+                get: { confirmSmart != nil },
+                set: { if !$0 { confirmSmart = nil } }
+            )
+        ) {
             Button("Cancel", role: .cancel) { confirmSmart = nil }
             Button("Delete from Photos", role: .destructive) { deleteSmart() }
         } message: {
@@ -1127,8 +1500,12 @@ struct DuplicatesView: View {
         let pendingLocked = LockedFolderStore.shared.pendingLocalIds
         let (m, c, p, report) = await Task.detached {
             let locked = pendingLocked.union(((try? env.store.lockedItems()) ?? []).compactMap(\.localIdentifier))
-            return (env.library.duplicateMessageIds, env.engine.cloudDuplicateGroups(), env.engine.phoneDuplicateGroups(),
-                    env.smartCleanup.scan(excluding: locked))
+            return (
+                env.library.duplicateMessageIds,
+                env.engine.cloudDuplicateGroups(excludingLocalIds: locked),
+                env.engine.phoneDuplicateGroups(excludingLocalIds: locked),
+                env.smartCleanup.scan(excluding: locked)
+            )
         }.value
         messageDuplicates = m
         cloudGroups = c
@@ -1141,19 +1518,19 @@ struct DuplicatesView: View {
     }
 
 
-    // MARK: - Similar photos (#15) — Lelvo Pro
+    // MARK: - Similar photos (#15) — Lelvo Plus
 
     @ViewBuilder private var similarSection: some View {
-        if !pro.isPro {
+        if !plus.isPlus {
             Section {
                 if smart.burstExtras > 0 {
                     LabeledContent("Possible burst extras", value: "\(smart.burstExtras) · \(Format.bytes(smart.burstBytes))")
                 }
-                Button { showProPaywall = true } label: {
-                    Label("Review similar photos with Pro", systemImage: "star.fill")
+                Button { showPlusPaywall = true } label: {
+                    Label("Review similar photos with Plus", systemImage: "sparkles")
                 }
             } header: {
-                HStack { Text("Similar Photos"); ProBadge() }
+                Text("Similar Photos")
             } footer: {
                 Text("Bursts and near-duplicates, with a Best pick to keep. Exact copies above stay free.")
             }
@@ -1175,43 +1552,49 @@ struct DuplicatesView: View {
                         .padding(.vertical, 4)
                     }
                 }
+                let safeExtras = Set(similar.flatMap { g in
+                    g.entries.filter { $0.id != g.best && !(($0.asset != nil) && $0.item?.status != .backedUp) }.map(\.id)
+                })
+                let allExtrasSelected = !safeExtras.isEmpty && safeExtras.isSubset(of: selectedSimilar)
                 HStack {
                     // Photos not backed up are never chosen for you: select them one by one if you mean it.
-                    Button("Select extras to delete") {
-                        selectedSimilar = Set(similar.flatMap { g in
-                            g.entries.filter { $0.id != g.best && !(($0.asset != nil) && $0.item?.status != .backedUp) }.map(\.id)
-                        })
+                    Button(allExtrasSelected ? "Deselect all" : "Select extras to delete") {
+                        Haptics.selection()
+                        selectedSimilar = allExtrasSelected ? [] : safeExtras
                     }
+                    .disabled(safeExtras.isEmpty && selectedSimilar.isEmpty)
                     Spacer()
                     Button(role: .destructive) { confirmSimilar = true } label: { Text("Delete \(selectedSimilar.count)") }
                         .disabled(selectedSimilar.isEmpty)
                 }
                 .buttonStyle(.borderless)
             } header: {
-                HStack { Text("Similar Photos"); ProBadge() }
+                Text("Similar Photos")
             } footer: {
                 Text("Photos taken moments apart that look almost the same. The suggested one to keep is marked Best. Photos on this \(Device.name) go to Recently Deleted in Photos; photos only in \(StorageWords.current.yourLibrary) go to Recently Deleted in Lelvo.")
             }
         }
     }
 
-    // MARK: - Screenshots / large videos / blurry — Lelvo Pro
+    // MARK: - Screenshots / large videos / blurry — Lelvo Plus
 
     @ViewBuilder private func smartBucketSection(_ bucket: SmartBucket, items: [SmartCleanupService.Item],
                                                  symbol: String) -> some View {
         if items.isEmpty { EmptyView() }
-        else if !pro.isPro {
+        else if !plus.isPlus {
             Section {
                 LabeledContent(items.count == 1 ? "1 item" : "\(items.count) items", value: Format.bytes(items.reduce(0) { $0 + $1.bytes }))
-                Button { showProPaywall = true } label: {
-                    Label("Review with Pro", systemImage: "star.fill")
+                Button { showPlusPaywall = true } label: {
+                    Label("Review with Plus", systemImage: "sparkles")
                 }
             } header: {
-                HStack { Label(header(for: bucket), systemImage: symbol); ProBadge() }
+                HStack { Label(header(for: bucket), systemImage: symbol); PlusBadge() }
             }
         } else {
+            let limit = bucketLimits[bucket] ?? SmartCleanupPolicy.pageSize
+            let shown = items.prefix(limit)
             Section {
-                ForEach(items.prefix(40)) { item in
+                ForEach(shown) { item in
                     let selected = selectedSmart.contains(item.id)
                     HStack(spacing: 12) {
                         if bucket == .largeVideos {
@@ -1225,6 +1608,7 @@ struct DuplicatesView: View {
                                         Label("Play Video", systemImage: "play.fill")
                                     }
                                     Button(role: selected ? nil : .destructive) {
+                                        Haptics.selection()
                                         if selected { selectedSmart.remove(item.id) } else { selectedSmart.insert(item.id) }
                                     } label: {
                                         Label(selected ? "Deselect" : "Select to Delete",
@@ -1236,8 +1620,16 @@ struct DuplicatesView: View {
                                 .accessibilityLabel("Preview video")
                                 .accessibilityHint("Tap to play or hold for a quick preview")
                                 .accessibilityAddTraits(.isButton)
+                        } else {
+                            SmartPhotoThumb(asset: item.asset)
+                                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .onTapGesture { previewPhoto = item }
+                                .accessibilityLabel("Preview photo")
+                                .accessibilityHint("Tap to inspect full size")
+                                .accessibilityAddTraits(.isButton)
                         }
                         Button {
+                            Haptics.selection()
                             if selected { selectedSmart.remove(item.id) } else { selectedSmart.insert(item.id) }
                         } label: {
                             HStack(spacing: 12) {
@@ -1246,7 +1638,7 @@ struct DuplicatesView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(item.asset.creationDate.map { Format.date($0) } ?? "Photo")
                                         .foregroundStyle(.primary)
-                                    Text(item.subtitle).font(.caption).foregroundStyle(.secondary)
+                                    Text(item.subtitle).font(.caption).foregroundStyle(.secondary).monospacedDigit()
                                 }
                                 Spacer()
                             }
@@ -1255,25 +1647,35 @@ struct DuplicatesView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                if items.count > 40 {
-                    Text("Showing 40 of \(items.count). Delete some, then pull to refresh.")
-                        .font(.caption).foregroundStyle(.secondary)
+                if items.count > shown.count {
+                    Button("Show more (\(items.count - shown.count) left)") {
+                        bucketLimits[bucket] = limit + SmartCleanupPolicy.pageSize
+                    }
+                    .font(.subheadline)
                 }
-                let shown = items.prefix(40)
-                let chosenCount = shown.filter { selectedSmart.contains($0.id) }.count
+                let shownIds = Set(shown.map(\.id))
+                let bucketSelected = selectedIds(in: bucket)
+                let allShownSelected = !shownIds.isEmpty && shownIds.isSubset(of: selectedSmart)
                 HStack {
-                    Button(items.count > 40 ? "Select \(shown.count) shown" : "Select all") {
-                        selectedSmart.formUnion(shown.map(\.id))
+                    Button(allShownSelected
+                           ? "Deselect all"
+                           : (items.count > shown.count ? "Select \(shown.count) shown" : "Select all")) {
+                        Haptics.selection()
+                        if allShownSelected {
+                            selectedSmart.subtract(items.map(\.id))
+                        } else {
+                            selectedSmart.formUnion(shownIds)
+                        }
                     }
                     Spacer()
                     Button(role: .destructive) { confirmSmart = bucket } label: {
-                        Text("Delete \(chosenCount)")
+                        Text("Delete \(bucketSelected.count)")
                     }
-                    .disabled(chosenCount == 0)
+                    .disabled(bucketSelected.isEmpty)
                 }
                 .buttonStyle(.borderless)
             } header: {
-                HStack { Label(header(for: bucket), systemImage: symbol); ProBadge() }
+                Label(header(for: bucket), systemImage: symbol)
             } footer: {
                 Text(footer(for: bucket))
             }
@@ -1295,7 +1697,7 @@ struct DuplicatesView: View {
         case .largeVideos:
             return "Videos over \(Int(SmartCleanupService.largeVideoSeconds / 60)) minutes or \(Format.bytes(SmartCleanupService.largeVideoBytes)). \(StorageWords.current.YourLibrary) is not changed."
         case .blurry:
-            return "Photos Vision marked as low quality on this \(Device.name). Available after Search has read them."
+            return "Blurry or low-quality photos on this \(Device.name), found on your device as Search scans your library."
         }
     }
 
@@ -1307,7 +1709,7 @@ struct DuplicatesView: View {
         case .largeVideos: items = smart.largeVideos
         case .blurry: items = smart.blurry
         }
-        return items.prefix(40).map(\.id).filter { selectedSmart.contains($0) }
+        return items.map(\.id).filter { selectedSmart.contains($0) }
     }
 
     private func deleteSmart() {
@@ -1349,7 +1751,10 @@ struct DuplicatesView: View {
                         .padding(4).foregroundStyle(.white)
                 }
             }
-            .onTapGesture { if selected { selectedSimilar.remove(id) } else { selectedSimilar.insert(id) } }
+            .onTapGesture {
+                Haptics.selection()
+                if selected { selectedSimilar.remove(id) } else { selectedSimilar.insert(id) }
+            }
             .accessibilityValue(selected ? "Will be deleted" : "")
             .accessibilityLabel("\(isBest ? "Best photo" : "Photo")\(notBackedUp ? ", not backed up" : "")\(entry.asset == nil ? ", only in the cloud" : "")\(selected ? ", selected" : "")")
             .accessibilityAddTraits(.isButton)
@@ -1412,6 +1817,8 @@ struct DuplicatesView: View {
     private func deletePhoneCopies() {
         let ids = Array(selectedCopies)
         Task {
+            busy = "Confirming copies…"
+            defer { busy = nil }
             do {
                 let n = try await env.engine.deletePhoneCopies(ids)
                 if n > 0 { Haptics.success() }
@@ -1460,6 +1867,69 @@ private struct DuplicateThumb: View {
                 }.value
                 if let local { image = local } else { image = try? await env.media.thumbnail(for: item) }
             }
+    }
+}
+
+private struct SmartPhotoThumb: View {
+    let asset: PHAsset
+    @State private var image: PlatformImage?
+
+    var body: some View {
+        Color.tileBackground
+            .frame(width: 48, height: 48)
+            .overlay { if let image { Image(platformImage: image).resizable().scaledToFill() } }
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .task(id: asset.localIdentifier) {
+                let target = CGSize(width: 144, height: 144)
+                image = await Task.detached(priority: .userInitiated) {
+                    await AppEnvironment.shared.photos.image(for: asset, targetSize: target)
+                }.value
+            }
+    }
+}
+
+private struct SmartPhotoPreviewSheet: View {
+    let item: SmartCleanupService.Item
+    @Binding var isSelected: Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var image: PlatformImage?
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                if let image {
+                    Image(platformImage: image)
+                        .resizable()
+                        .scaledToFit()
+                } else {
+                    ProgressView().tint(.white)
+                }
+            }
+            .navigationTitle(item.asset.creationDate.map { Format.date($0) } ?? "Photo")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(isSelected ? "Keep" : "Select to delete") {
+                        isSelected.toggle()
+                        dismiss()
+                    }
+                }
+            }
+            .task(id: item.id) {
+                image = await Task.detached(priority: .userInitiated) {
+                    await AppEnvironment.shared.photos.image(for: item.asset, targetSize: CGSize(width: 1600, height: 1600))
+                }.value
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 520, minHeight: 460)
+        #endif
     }
 }
 
@@ -1668,31 +2138,56 @@ struct ToolLabel: View {
 /// battery or lighting up a dark room. Restores the exact previous screen brightness on exit.
 private struct DimmedBackupOverlay: View {
     @ObservedObject var activity: BackupActivity
+    @ObservedObject var multiCopy: MultiCopyService
+    let totalBackedUp: Int
     let onWake: () -> Void
     @State private var savedBrightness: CGFloat?
+
+    private var isActive: Bool {
+        activity.isRunning || multiCopy.isRepairing
+    }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             VStack(spacing: 14) {
-                Image(systemName: "icloud.and.arrow.up")
+                Image(systemName: activity.isRunning ? "icloud.and.arrow.up" : "arrow.triangle.2.circlepath")
                     .font(.system(size: 30, weight: .light))
                     .foregroundStyle(.white.opacity(0.45))
 
-                if activity.total > 0 {
-                    Text("\(activity.done.formatted()) of \(activity.total.formatted())")
+                if activity.isRunning {
+                    if activity.total > 0 {
+                        Text("\(activity.done.formatted()) of \(activity.total.formatted())")
+                            .font(.system(.title2, design: .rounded, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.75))
+                    } else {
+                        Text("Backing up…")
+                            .font(.title3.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.7))
+                    }
+                    if let eta = activity.overallTimeLeft {
+                        Text(eta)
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.45))
+                    }
+                } else if multiCopy.isRepairing {
+                    let confirmed = min(multiCopy.verifiedSecondaryItemCount, max(totalBackedUp, multiCopy.verifiedSecondaryItemCount))
+                    let total = max(totalBackedUp, confirmed, 1)
+                    Text("\(confirmed.formatted()) of \(total.formatted())")
                         .font(.system(.title2, design: .rounded, weight: .semibold).monospacedDigit())
                         .foregroundStyle(.white.opacity(0.75))
+                    Text("Copying to \(multiCopy.secondaryProviderName)")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.45))
+                    if let eta = multiCopy.overallTimeLeft {
+                        Text(eta)
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.45))
+                    }
                 } else {
-                    Text("Backing up…")
+                    Text("Transfer complete")
                         .font(.title3.weight(.medium))
                         .foregroundStyle(.white.opacity(0.7))
-                }
-
-                if let eta = activity.overallTimeLeft {
-                    Text(eta)
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.45))
                 }
 
                 Text("Tap anywhere to wake")
@@ -1714,8 +2209,8 @@ private struct DimmedBackupOverlay: View {
             }
         }
         .onDisappear { restoreBrightness() }
-        .onChange(of: activity.isRunning) { _, running in
-            if !running { wake() }
+        .onChange(of: isActive) { _, active in
+            if !active { wake() }
         }
     }
 

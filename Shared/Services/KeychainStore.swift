@@ -11,6 +11,16 @@ enum KeychainStore {
         case lockedFolderIds
         /// Google Drive: the OAuth refresh token for `drive.file` (never logged, never synced).
         case googleRefreshToken
+        /// Dropbox: the OAuth refresh token for the App Folder scope (never logged, never synced).
+        case dropboxRefreshToken
+        /// Microsoft OneDrive: the OAuth refresh token for `Files.ReadWrite.AppFolder` (never logged, never synced).
+        case onedriveRefreshToken
+        /// S3-compatible BYO cloud credentials (never logged, never synced).
+        case s3AccessKeyId, s3SecretAccessKey
+        /// Personal server / NAS WebDAV credentials (never logged, never synced).
+        case webdavUsername, webdavPassword
+        /// Partner / Collaborative albums X25519 private key (never logged, never synced).
+        case partnerX25519PrivateKey
     }
 
     /// The Mac test app (`LelvoMacTestApp`) resets itself on every run. A Mac's keychain is shared between apps, so
@@ -30,7 +40,10 @@ enum KeychainStore {
     static func set(_ data: Data?, for key: Key) -> Bool {
         let deleted = SecItemDelete(query(key) as CFDictionary)
         guard let data else {
-            if deleted == errSecSuccess || deleted == errSecItemNotFound { return true }
+            if deleted == errSecSuccess || deleted == errSecItemNotFound {
+                AppLog.invalidateSecretCache()
+                return true
+            }
             AppLog.shared.warn("Keychain: couldn't remove \(key.rawValue) (status \(deleted))")
             return false
         }
@@ -42,11 +55,19 @@ enum KeychainStore {
             let updated = SecItemUpdate(query(key) as CFDictionary,
                                         [kSecValueData as String: data,
                                          kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly] as CFDictionary)
-            if updated != errSecSuccess { AppLog.shared.warn("Keychain: couldn't replace \(key.rawValue) (status \(updated))") }
-            return updated == errSecSuccess
+            if updated == errSecSuccess {
+                AppLog.invalidateSecretCache()
+                return true
+            }
+            AppLog.shared.warn("Keychain: couldn't replace \(key.rawValue) (status \(updated))")
+            return false
         }
-        if added != errSecSuccess { AppLog.shared.warn("Keychain: couldn't store \(key.rawValue) (status \(added))") }
-        return added == errSecSuccess
+        if added == errSecSuccess {
+            AppLog.invalidateSecretCache()
+            return true
+        }
+        AppLog.shared.warn("Keychain: couldn't store \(key.rawValue) (status \(added))")
+        return false
     }
 
     enum Read {
@@ -88,7 +109,8 @@ enum KeychainStore {
     /// Deliberately leaves opt-in iCloud Keychain recovery backups intact so signing out or reinstalling can still recover.
     @discardableResult
     static func wipe() -> [Key] {
-        Key.allCases.filter { !set(nil as Data?, for: $0) }
+        deleteAllLocalRecoveryKeys()
+        return Key.allCases.filter { !set(nil as Data?, for: $0) }
     }
 
     // MARK: - Opt-in iCloud Keychain recovery key backup
@@ -96,29 +118,59 @@ enum KeychainStore {
     /// Separate service for opt-in iCloud Keychain recovery keys, keyed by `LibraryLocation.key`.
     private static var cloudRecoveryService: String { "\(service).recovery" }
 
-    /// iCloud Keychain sync (`kSecAttrSynchronizable`) works on signed iOS builds without extra entitlements.
-    /// Local ad-hoc signed Mac builds lack a provisioning profile and return `errSecMissingEntitlement`, so we
-    /// keep it iOS-only unless the platform supports synchronizable items.
-    static var isCloudBackupAvailable: Bool {
+    /// Shared iCloud Keychain access group between iOS (`app.lelvo.ios`) and provisioned macOS (`app.lelvo.mac`).
+    private static let sharedCloudAccessGroup = "47PTVGK8BJ.app.lelvo.shared"
+
+    /// True when this build is signed with the shared `47PTVGK8BJ.app.lelvo.shared` Keychain Access Group entitlement
+    /// (all signed iOS builds and Developer ID provisioned macOS builds). Local ad-hoc Mac builds and forks return
+    /// `errSecMissingEntitlement` and degrade cleanly without error.
+    private static let hasSharedCloudAccessGroup: Bool = {
+        var q = cloudRecoveryQuery(locationKey: "__probe_shared__", accessGroup: sharedCloudAccessGroup)
+        q[kSecReturnAttributes as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        let status = SecItemCopyMatching(q as CFDictionary, nil)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }()
+
+    /// iCloud Keychain sync (`kSecAttrSynchronizable`) works on signed iOS builds and on provisioned macOS builds
+    /// (Developer ID with profile / Mac App Store) via the Data Protection Keychain. Local ad-hoc signed Mac builds
+    /// return `errSecMissingEntitlement`, so macOS probes once and degrades cleanly without error.
+    static let isCloudBackupAvailable: Bool = {
         #if os(iOS)
         return true
         #else
-        return false
+        if hasSharedCloudAccessGroup { return true }
+        var q = cloudRecoveryQuery(locationKey: "__probe__", accessGroup: nil)
+        q[kSecReturnAttributes as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        let status = SecItemCopyMatching(q as CFDictionary, nil)
+        return status == errSecSuccess || status == errSecItemNotFound
         #endif
-    }
+    }()
 
-    private static func cloudRecoveryQuery(locationKey: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: cloudRecoveryService,
-         kSecAttrAccount as String: locationKey,
-         kSecAttrSynchronizable as String: kCFBooleanTrue as Any]
+    private static func cloudRecoveryQuery(locationKey: String, accessGroup: String?) -> [String: Any] {
+        var q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: cloudRecoveryService,
+            kSecAttrAccount as String: locationKey,
+            kSecAttrSynchronizable as String: kCFBooleanTrue as Any
+        ]
+        if let accessGroup {
+            q[kSecAttrAccessGroup as String] = accessGroup
+        }
+        #if os(macOS)
+        // Required on macOS so synchronizable items go to the Data Protection Keychain (iCloud Keychain), not login.keychain.
+        q[kSecUseDataProtectionKeychain as String] = kCFBooleanTrue as Any
+        #endif
+        return q
     }
 
     /// Saves a library's recovery key text to iCloud Keychain (opt-in, end-to-end encrypted by Apple).
     @discardableResult
     static func saveCloudRecoveryKey(_ text: String, for locationKey: String) -> Bool {
         guard isCloudBackupAvailable, let data = text.data(using: .utf8) else { return false }
-        let query = cloudRecoveryQuery(locationKey: locationKey)
+        let group = hasSharedCloudAccessGroup ? sharedCloudAccessGroup : nil
+        let query = cloudRecoveryQuery(locationKey: locationKey, accessGroup: group)
         SecItemDelete(query as CFDictionary)
         var attrs = query
         attrs[kSecValueData as String] = data
@@ -134,9 +186,24 @@ enum KeychainStore {
     }
 
     /// Reads an opt-in recovery key backed up to iCloud Keychain for `locationKey`, if present.
+    /// Checks the shared iOS/macOS access group first; if found only in the legacy per-app group, silently migrates
+    /// it into the shared group so the user's Mac and iPhone share it immediately.
     static func readCloudRecoveryKey(for locationKey: String) -> String? {
         guard isCloudBackupAvailable else { return nil }
-        var q = cloudRecoveryQuery(locationKey: locationKey)
+        if hasSharedCloudAccessGroup, let shared = readCloudRecoveryKeyRaw(locationKey: locationKey, accessGroup: sharedCloudAccessGroup) {
+            return shared
+        }
+        if let legacy = readCloudRecoveryKeyRaw(locationKey: locationKey, accessGroup: nil) {
+            if hasSharedCloudAccessGroup {
+                _ = saveCloudRecoveryKey(legacy, for: locationKey)
+            }
+            return legacy
+        }
+        return nil
+    }
+
+    private static func readCloudRecoveryKeyRaw(locationKey: String, accessGroup: String?) -> String? {
+        var q = cloudRecoveryQuery(locationKey: locationKey, accessGroup: accessGroup)
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: CFTypeRef?
@@ -147,16 +214,85 @@ enum KeychainStore {
 
     static func hasCloudRecoveryKey(for locationKey: String) -> Bool {
         guard isCloudBackupAvailable else { return false }
-        var q = cloudRecoveryQuery(locationKey: locationKey)
-        q[kSecReturnAttributes as String] = true
-        q[kSecMatchLimit as String] = kSecMatchLimitOne
-        return SecItemCopyMatching(q as CFDictionary, nil) == errSecSuccess
+        if hasSharedCloudAccessGroup {
+            var q = cloudRecoveryQuery(locationKey: locationKey, accessGroup: sharedCloudAccessGroup)
+            q[kSecReturnAttributes as String] = true
+            q[kSecMatchLimit as String] = kSecMatchLimitOne
+            if SecItemCopyMatching(q as CFDictionary, nil) == errSecSuccess { return true }
+        }
+        var legacy = cloudRecoveryQuery(locationKey: locationKey, accessGroup: nil)
+        legacy[kSecReturnAttributes as String] = true
+        legacy[kSecMatchLimit as String] = kSecMatchLimitOne
+        if SecItemCopyMatching(legacy as CFDictionary, nil) == errSecSuccess {
+            // Silently migrate legacy per-app iCloud Keychain entry into the shared iOS/macOS group so Mac sees it
+            // automatically with zero user interaction.
+            if hasSharedCloudAccessGroup, let text = readCloudRecoveryKeyRaw(locationKey: locationKey, accessGroup: nil) {
+                _ = saveCloudRecoveryKey(text, for: locationKey)
+            }
+            return true
+        }
+        return false
     }
 
     @discardableResult
     static func deleteCloudRecoveryKey(for locationKey: String) -> Bool {
         guard isCloudBackupAvailable else { return true }
-        let status = SecItemDelete(cloudRecoveryQuery(locationKey: locationKey) as CFDictionary)
+        var ok = true
+        if hasSharedCloudAccessGroup {
+            let s = SecItemDelete(cloudRecoveryQuery(locationKey: locationKey, accessGroup: sharedCloudAccessGroup) as CFDictionary)
+            ok = ok && (s == errSecSuccess || s == errSecItemNotFound)
+        }
+        let s = SecItemDelete(cloudRecoveryQuery(locationKey: locationKey, accessGroup: nil) as CFDictionary)
+        return ok && (s == errSecSuccess || s == errSecItemNotFound)
+    }
+
+    // MARK: - Local device Keychain recovery key (works on all iOS and macOS builds, including DMG)
+
+    /// Separate local-only service so macOS DMG builds and users with iCloud Keychain off can still show a
+    /// "Link a device" QR after creating, scanning, or rotating a recovery key. Never syncs off-device.
+    private static var localRecoveryService: String { "\(service).recovery.local" }
+
+    private static func localRecoveryQuery(locationKey: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: localRecoveryService,
+            kSecAttrAccount as String: locationKey
+        ]
+    }
+
+    @discardableResult
+    static func saveLocalRecoveryKey(_ text: String, for locationKey: String) -> Bool {
+        guard let data = text.data(using: .utf8) else { return false }
+        let query = localRecoveryQuery(locationKey: locationKey)
+        SecItemDelete(query as CFDictionary)
+        var attrs = query
+        attrs[kSecValueData as String] = data
+        attrs[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let status = SecItemAdd(attrs as CFDictionary, nil)
+        return status == errSecSuccess
+    }
+
+    static func readLocalRecoveryKey(for locationKey: String) -> String? {
+        var q = localRecoveryQuery(locationKey: locationKey)
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out: CFTypeRef?
+        let status = SecItemCopyMatching(q as CFDictionary, &out)
+        guard status == errSecSuccess, let data = out as? Data else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    @discardableResult
+    static func deleteLocalRecoveryKey(for locationKey: String) -> Bool {
+        let status = SecItemDelete(localRecoveryQuery(locationKey: locationKey) as CFDictionary)
         return status == errSecSuccess || status == errSecItemNotFound
+    }
+
+    static func deleteAllLocalRecoveryKeys() {
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: localRecoveryService
+        ]
+        SecItemDelete(q as CFDictionary)
     }
 }

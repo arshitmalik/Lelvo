@@ -28,6 +28,18 @@ final class AppEnvironment: @unchecked Sendable {
             case .drive(let folderId, _):
                 guard let drive = makeDriveProvider(folderId: folderId) else { return nil }
                 made = drive
+            case .dropbox(let folderId, _):
+                guard let dropbox = makeDropboxProvider(folderId: folderId) else { return nil }
+                made = dropbox
+            case .onedrive(let folderId, _):
+                guard let onedrive = makeOneDriveProvider(folderId: folderId) else { return nil }
+                made = onedrive
+            case .s3:
+                guard let s3 = s3Provider() else { return nil }
+                made = s3
+            case .webdav:
+                guard let webdav = webdavProvider() else { return nil }
+                made = webdav
             }
             currentStorage = (location, made)
             return made
@@ -56,6 +68,43 @@ final class AppEnvironment: @unchecked Sendable {
     /// library, use `storage`.
     func driveProvider(folderId: String) -> DriveProvider? { makeDriveProvider(folderId: folderId) }
 
+    /// A Dropbox client for this device's Dropbox sign-in; nil when not signed in or the build has no App key.
+    func dropboxClient() -> DropboxClient? {
+        guard let tokens = DropboxSignIn.tokenSource() else { return nil }
+        return DropboxClient(transport: DropboxSignIn.transport, tokens: tokens)
+    }
+
+    /// A provider for a Dropbox library folder.
+    func dropboxProvider(folderId: String) -> DropboxProvider? { makeDropboxProvider(folderId: folderId) }
+
+    /// A OneDrive client for this device's Microsoft sign-in; nil when not signed in or the build has no Client ID.
+    func onedriveClient() -> OneDriveClient? {
+        guard let tokens = OneDriveSignIn.tokenSource() else { return nil }
+        return OneDriveClient(transport: OneDriveSignIn.transport, tokens: tokens)
+    }
+
+    /// A provider for a OneDrive library folder.
+    func onedriveProvider(folderId: String) -> OneDriveProvider? { makeOneDriveProvider(folderId: folderId) }
+
+    /// A provider for a secondary Telegram copy channel (Multi-Copy when a cloud provider is primary).
+    func telegramProvider(chatId: Int64) -> TelegramProvider {
+        TelegramProvider(td: td, library: library, chatId: chatId, pacer: uploadPacer, pinToCurrentLibrary: false)
+    }
+
+    /// A ready-to-use S3-compatible `StorageProvider` (Cloudflare R2, Backblaze B2, AWS S3, Wasabi, MinIO)
+    /// using `BackgroundS3Transport` so iOS uploads hand off to `nsurlsessiond`.
+    func s3Provider() -> S3Provider? {
+        guard let (config, credentials) = S3ConnectionService.loadSavedConfigAndCredentials() else { return nil }
+        return S3Provider(config: config, credentials: credentials, transport: BackgroundS3Transport())
+    }
+
+    /// A ready-to-use WebDAV `StorageProvider` (Nextcloud, Synology NAS, Hetzner Storage Box, custom server)
+    /// using `BackgroundDriveTransport` so iOS uploads hand off to `nsurlsessiond`.
+    func webdavProvider() -> WebDAVProvider? {
+        guard let (config, credentials) = WebDAVConnectionService.loadSavedConfigAndCredentials() else { return nil }
+        return WebDAVProvider(config: config, credentials: credentials, transport: BackgroundDriveTransport())
+    }
+
     private func makeDriveProvider(folderId: String) -> DriveProvider? {
         guard let client = driveClient() else { return nil }
         let store = self.store
@@ -67,6 +116,28 @@ final class AppEnvironment: @unchecked Sendable {
                                  return (c[.backedUp] ?? 0) + (c[.trashed] ?? 0) > 0
                              },
                              forgetSignIn: { GoogleSignIn.forget() })
+    }
+
+    private func makeDropboxProvider(folderId: String) -> DropboxProvider? {
+        guard let client = dropboxClient() else { return nil }
+        let store = self.store
+        return DropboxProvider(client: client, folderId: folderId,
+                               hadItems: {
+                                   guard let c = try? store.counts() else { return true }
+                                   return (c[.backedUp] ?? 0) + (c[.trashed] ?? 0) > 0
+                               },
+                               forgetSignIn: { DropboxSignIn.forget() })
+    }
+
+    private func makeOneDriveProvider(folderId: String) -> OneDriveProvider? {
+        guard let client = onedriveClient() else { return nil }
+        let store = self.store
+        return OneDriveProvider(client: client, folderId: folderId,
+                                hadItems: {
+                                    guard let c = try? store.counts() else { return true }
+                                    return (c[.backedUp] ?? 0) + (c[.trashed] ?? 0) > 0
+                                },
+                                forgetSignIn: { OneDriveSignIn.forget() })
     }
     private(set) var uploadPacer: TelegramUploadPacer!
     private(set) var reader: MediaReader!
@@ -119,11 +190,16 @@ final class AppEnvironment: @unchecked Sendable {
         secondCopy = SecondCopyService(environment: self)
         importer = TakeoutImporter(environment: self)
         uploader.storage = { [unowned self] in self.storage(for: $0) }
+        SemanticModelManager.activateInstalledMobileCLIPIfReady()
     }
 
-    /// False only for a library somewhere else (Drive): then nothing talks to Telegram, and Telegram's sign-in state
-    /// says nothing about the library.
-    var usesTelegram: Bool { library.location?.kind != .drive && !library.hasUnreadableLocation }
+    /// True only for a Telegram library (or when no cloud folder location is set yet): cloud providers (Drive,
+    /// Dropbox, OneDrive) never start TDLib or depend on Telegram's sign-in state (D-008).
+    var usesTelegram: Bool {
+        guard !library.hasUnreadableLocation else { return false }
+        guard let kind = library.location?.kind else { return true }
+        return kind == .telegram
+    }
 
     /// Forgets the provider made for the current library, so the next call makes a new one (after a Google sign-in or
     /// sign-out: a cached Drive provider would keep the old account's token until it expired).
@@ -180,6 +256,16 @@ final class AppEnvironment: @unchecked Sendable {
             let date = (try? url.resourceValues(forKeys: Set(keys)))?.contentModificationDate
             if let date, Date().timeIntervalSince(date) > age { try? fm.removeItem(at: url) }
         }
+        // Reap orphaned multi-copy transfer files left behind if the app was killed mid-mirror.
+        // Keep `mc-handoff` intact during an active pipelined backup/copy; stale entries age out after `age`.
+        let mcActive = MultiCopyService.isMirroringSnapshot || MultiCopyService.isSecondCopyPipelineEnabledSnapshot
+        let mcIdleAge: TimeInterval = mcActive ? age : 0
+        for url in (try? fm.contentsOfDirectory(at: staging, includingPropertiesForKeys: keys)) ?? [] where url.lastPathComponent.hasPrefix("mc-") {
+            let date = (try? url.resourceValues(forKeys: Set(keys)))?.contentModificationDate
+            if mcIdleAge == 0 || (date.map { Date().timeIntervalSince($0) > mcIdleAge } ?? true) {
+                try? fm.removeItem(at: url)
+            }
+        }
         KeptPart.prune(in: staging)
     }
 
@@ -229,10 +315,13 @@ final class AppEnvironment: @unchecked Sendable {
         lap("backup stopped, current index saved")
         await TrashSync.shared.sendBeforeLeaving()
         await MetaSync.shared.sendBeforeLeaving()
+        await LinkedDevicesService.shared.removeCurrentDeviceBeforeLeaving()
         TrashSync.shared.resetState()
         let previousChat = library.chatId
         if let previousChat { LibrarySnapshots.saveChoices(chatId: previousChat, store: store) }
         reader.forgetCaches()
+        dropStorageCache()
+        clearCachesForLibrarySwitch()
         if let verified {
             library.use(verified)
         } else {
@@ -255,22 +344,30 @@ final class AppEnvironment: @unchecked Sendable {
             try store.upsert(saved)
             await MainActor.run {
                 LockedFolderStore.shared.reloadForLibrary()
+                MultiCopyService.shared.reloadForCurrentLibrary()
+                LinkedDevicesService.shared.reloadForCurrentLibrary()
+                SecondCopyActivity.shared.reset()
                 BackupActivity.shared.lastSummary = nil
                 BackupActivity.shared.message = nil
+                TrashSync.shared.startForegroundPolling()
             }
             lap("saved index restored (\(saved.count) items)")
             Task.detached(priority: .utility) { [self] in
                 let summary = try? await library.scan(full: true)
                 let linked = engine.relinkRestoredItems()
+                _ = await TrashSync.shared.afterCatchUp()
                 appLog("Switched library (background re-scan): \(summary?.items ?? -1) items, \(linked) linked to this \(Device.name)")
             }
             return
         }
         let summary = try await library.scan(full: true)
+        _ = await TrashSync.shared.afterCatchUp()
         await MainActor.run {
             LockedFolderStore.shared.reloadForLibrary()
+            MultiCopyService.shared.reloadForCurrentLibrary()
             BackupActivity.shared.lastSummary = nil
             BackupActivity.shared.message = nil
+            TrashSync.shared.startForegroundPolling()
         }
         lap("scanned")
         appLog("Switched library: \(summary.items) items")
@@ -281,30 +378,47 @@ final class AppEnvironment: @unchecked Sendable {
     }
 
     /// Creates a new, empty library and makes it the current one (the local index of the old one is cleared;
-    /// both libraries stay in Telegram).
+    /// both libraries stay in the cloud).
     /// Returns the new library's recovery key (encrypted libraries), to show once.
     func createLibraryAndSwitch(title: String, passphrase: String?) async throws -> RecoveryKey? {
+        if case .s3? = library.location {
+            throw LibraryError.noLibrary
+        }
+        if case .webdav? = library.location {
+            throw LibraryError.noLibrary
+        }
         engine.stopForLibrarySwitch()
         for _ in 0..<40 where engine.isRunning { try? await Task.sleep(nanoseconds: 250_000_000) }
+        // Preserve the outgoing Telegram library's index snapshot so switching back later is instant.
+        if let currentChat = library.chatId {
+            LibrarySnapshots.save(chatId: currentChat, items: (try? store.allItems()) ?? [])
+        }
         await TrashSync.shared.sendBeforeLeaving()
         await MetaSync.shared.sendBeforeLeaving()
+        await LinkedDevicesService.shared.removeCurrentDeviceBeforeLeaving()
         TrashSync.shared.resetState()
         if let current = library.location?.key { LibrarySnapshots.saveChoices(libraryKey: current, store: store) }
         // Made first: if that fails, the current library and its index stay exactly as they were.
         let recovery: RecoveryKey?
         if usesTelegram {
             recovery = try await library.createLibrary(title: title, passphrase: passphrase).recoveryKey
+        } else if let kind = library.location?.kind, kind == .dropbox || kind == .onedrive {
+            guard let passphrase else { throw LibraryError.locked }
+            recovery = try await library.createCloudLibrary(kind: kind, title: title, passphrase: passphrase).1
         } else {
             // A Drive library's new library goes in the same Google Drive; Drive libraries are always encrypted.
             guard let passphrase else { throw LibraryError.locked }
             recovery = try await library.createDriveLibrary(title: title, passphrase: passphrase).1
         }
+        dropStorageCache()
         try store.deleteAll()
         reader.forgetCaches()
         await MainActor.run {
             LockedFolderStore.shared.reloadForLibrary()
+            MultiCopyService.shared.reloadForCurrentLibrary()
             BackupActivity.shared.lastSummary = nil
             BackupActivity.shared.message = nil
+            TrashSync.shared.startForegroundPolling()
         }
         appLog("Created and switched to a new library")
         return recovery
@@ -318,18 +432,24 @@ final class AppEnvironment: @unchecked Sendable {
         for _ in 0..<40 where engine.isRunning { try? await Task.sleep(nanoseconds: 250_000_000) }
         await TrashSync.shared.sendBeforeLeaving()
         await MetaSync.shared.sendBeforeLeaving()
+        await LinkedDevicesService.shared.removeCurrentDeviceBeforeLeaving()
         TrashSync.shared.resetState()
         if let current = library.location?.key { LibrarySnapshots.saveChoices(libraryKey: current, store: store) }
         reader.forgetCaches()
+        dropStorageCache()
+        clearCachesForLibrarySwitch()
         library.use(verified)
         try store.deleteAll()
         let restoredWaiting = LibrarySnapshots.restoreChoices(libraryKey: verified.location.key, store: store)
         let summary = try await library.scan(full: true)
+        _ = await TrashSync.shared.afterCatchUp()
         if restoredWaiting { TrashSync.shared.schedule(); MetaSync.shared.schedule() }
         await MainActor.run {
             LockedFolderStore.shared.reloadForLibrary()
+            MultiCopyService.shared.reloadForCurrentLibrary()
             BackupActivity.shared.lastSummary = nil
             BackupActivity.shared.message = nil
+            TrashSync.shared.startForegroundPolling()
         }
         appLog("Switched Drive library: \(summary.items) items")
         Task.detached(priority: .utility) { [self] in
@@ -338,42 +458,112 @@ final class AppEnvironment: @unchecked Sendable {
         }
     }
 
-    /// Wipes local state (sign out / reset). The Telegram channel is not touched.
+    /// Switches to another Dropbox or OneDrive library in the same account.
+    func switchLibrary(toCloud target: CloudFolderCatalog.Library, passphrase: String?) async throws {
+        guard let verified = try await library.verify(cloud: target, secret: passphrase) else { throw LibraryError.noLibrary }
+        engine.stopForLibrarySwitch()
+        for _ in 0..<40 where engine.isRunning { try? await Task.sleep(nanoseconds: 250_000_000) }
+        await TrashSync.shared.sendBeforeLeaving()
+        await MetaSync.shared.sendBeforeLeaving()
+        await LinkedDevicesService.shared.removeCurrentDeviceBeforeLeaving()
+        TrashSync.shared.resetState()
+        if let current = library.location?.key { LibrarySnapshots.saveChoices(libraryKey: current, store: store) }
+        reader.forgetCaches()
+        dropStorageCache()
+        clearCachesForLibrarySwitch()
+        library.use(verified)
+        try store.deleteAll()
+        let restoredWaiting = LibrarySnapshots.restoreChoices(libraryKey: verified.location.key, store: store)
+        let summary = try await library.scan(full: true)
+        _ = await TrashSync.shared.afterCatchUp()
+        if restoredWaiting { TrashSync.shared.schedule(); MetaSync.shared.schedule() }
+        await MainActor.run {
+            LockedFolderStore.shared.reloadForLibrary()
+            MultiCopyService.shared.reloadForCurrentLibrary()
+            BackupActivity.shared.lastSummary = nil
+            BackupActivity.shared.message = nil
+            TrashSync.shared.startForegroundPolling()
+        }
+        appLog("Switched \(StorageWords(kind: target.kind).name) library: \(summary.items) items")
+        Task.detached(priority: .utility) { [self] in
+            let linked = engine.relinkRestoredItems()
+            if linked > 0 { appLog("Linked \(linked) restored items to this \(Device.name)") }
+        }
+    }
+
+    /// Clears all in-memory and on-disk decrypted media caches and in-flight handoff/upload sessions when switching
+    /// libraries so nothing from the previous library can linger or appear in the new one.
+    private func clearCachesForLibrarySwitch() {
+        ThumbnailPipeline.shared.clearMemory()
+        ThumbHashImages.shared.clearMemory()
+        thumbnailCache.clear()
+        originalsCache.clear()
+        driveSessions.clearAll()
+        LocalMirrorHandoff.clearAll(in: stagingDirectory)
+    }
+
+    /// Wipes local state (sign out / reset). The cloud library is not touched.
     /// `keepingChoices`: the user didn't ask for this (the session ended elsewhere), so signing in to the same library
     /// again must not undo their deletes.
-    func resetEverything(keepingChoices: Bool = false) async {
+    /// `onLocalWipeComplete`: invoked on the main actor the moment SQLite, caches, Keychain, and defaults are clean
+    /// (before waiting on slower TDLib network teardown) so the UI performs one clean, glitch-free transition.
+    func resetEverything(
+        keepingChoices: Bool = false,
+        preserveIntroDone: Bool = false,
+        onLocalWipeComplete: (@MainActor @Sendable () -> Void)? = nil
+    ) async {
         appLog("Reset this \(Device.name): signing out and removing Lelvo's local data")
         DemoMode.exit()
         // Stop uploads before the session goes; the paused flag is wiped with the other settings below.
         engine.pause()
-        for _ in 0..<20 where engine.isRunning { try? await Task.sleep(nanoseconds: 250_000_000) }
+        for _ in 0..<8 where engine.isRunning { try? await Task.sleep(nanoseconds: 100_000_000) }
         // The second copy's folder isn't touched; only the setting goes, with the others below.
         secondCopy.cancelRun()
+        await MainActor.run { MultiCopyService.shared.resetAllLocalData() }
         search.reset()
+        SemanticSearchService.shared.reset()
+        await MainActor.run { ShareLinkService.shared.reset() }
+        await MainActor.run { SharedAlbumService.shared.reset() }
+        await MainActor.run { S3ConnectionService.shared.clear() }
+        await MainActor.run { WebDAVConnectionService.shared.clear() }
+        await MainActor.run { PeopleStore.shared.reset() }
         await TrashSync.shared.sendBeforeLeaving()
         await MetaSync.shared.sendBeforeLeaving()
+        await LinkedDevicesService.shared.removeCurrentDeviceBeforeLeaving()
         TrashSync.shared.resetState()
         dropStorageCache()
         if keepingChoices, let current = library.location?.key { LibrarySnapshots.saveChoices(libraryKey: current, store: store) }
-        // Clear library location and local index before waiting on TDLib so any in-flight scan or rebuilt UI sees an empty store.
+        // Clear library location, local SQLite index, in-memory thumbnail caches, disk caches, Keychain, and defaults
+        // BEFORE transitioning the UI so the signed-out Photos grid never flashes old cloud items or stale settings.
         library.forget()
         try? store.deleteAll()
-        await MainActor.run {
-            LockedFolderStore.shared.reloadForLibrary()
-            BackupActivity.shared.reset()
-            SecondCopyActivity.shared.reset()
-        }
-        await td.destroyLocalData()
+        ThumbnailPipeline.shared.clearMemory()
+        ThumbHashImages.shared.clearMemory()
         thumbnailCache.clear()
         originalsCache.clear()
         reader.forgetCaches()
         driveSessions.clearAll()
+        LocalMirrorHandoff.clearAll(in: stagingDirectory)
         try? FileManager.default.removeItem(at: stagingDirectory)
         try? FileManager.default.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
         let kept = KeychainStore.wipe()
         LibrarySnapshots.removeAll(keepingChoices: keepingChoices)
         // Every setting, not a list of them: anything left made the next start skip sign-in steps.
         if let id = Bundle.main.bundleIdentifier { UserDefaults.standard.removePersistentDomain(forName: id) }
+        // Immediately restore default preferences (`wifiOnly`, `streamingCopies`, `keepAwakeDuringBackup`, etc.)
+        // so the app never runs with all-false defaults until next launch.
+        Prefs.registerDefaults()
+        if preserveIntroDone {
+            UserDefaults.standard.set(true, forKey: Prefs.Key.introDone)
+        }
+        await MainActor.run {
+            LockedFolderStore.shared.reloadForLibrary()
+            BackupActivity.shared.reset()
+            SecondCopyActivity.shared.reset()
+            onLocalWipeComplete?()
+        }
+        // Finish slower TDLib local data teardown in the background after the UI has already transitioned cleanly.
+        await td.destroyLocalData()
         if kept.isEmpty {
             appLog("Reset finished")
         } else {

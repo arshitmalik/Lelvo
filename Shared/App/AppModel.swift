@@ -20,10 +20,25 @@ final class AppModel: ObservableObject {
     /// The storage picked in the chooser, for the sign-in that follows.
     @Published var chosenStorage: StorageKind = .telegram
 
+    /// Opens "Choose where to back up". If a prior presentation was dropped during a sheet or session transition,
+    /// resetting `false → true` guarantees SwiftUI presents the sheet instead of ignoring a `true → true` write.
+    func openStorageChooser() {
+        appLog("UI: openStorageChooser() (onboardingComplete=\(onboardingComplete), alreadyShown=\(showStorageChooser))")
+        if showStorageChooser {
+            showStorageChooser = false
+            Task { @MainActor in
+                await Task.yield()
+                self.showStorageChooser = true
+            }
+        } else {
+            showStorageChooser = true
+        }
+    }
+
     /// Back Up with no storage connected opens the chooser instead of queueing photos for a library that doesn't
     /// exist yet (they would upload later to whichever library came next). Returns false when it did that.
     func storageReadyForBackup() -> Bool {
-        guard onboardingComplete else { showStorageChooser = true; return false }
+        guard onboardingComplete else { openStorageChooser(); return false }
         return true
     }
     @Published var selectedTab: Tab = .gallery
@@ -32,6 +47,7 @@ final class AppModel: ObservableObject {
     @Published var needsSignIn = false
     private var authObserver: UUID?
     private var sessionEndObserver: NSObjectProtocol?
+    private var deviceRevokeObserver: NSObjectProtocol?
 
     init() {
         // Without a session nothing here can reach the library, so this works like Sign out and reset. The channel and the
@@ -42,6 +58,14 @@ final class AppModel: ObservableObject {
                 guard model.onboardingComplete, !UITestSupport.isDemo, !DemoMode.isActive else { return }
                 // A Telegram session ending says nothing about a library in Drive: never reset one for it.
                 guard AppEnvironment.shared.usesTelegram else { return }
+                model.reset(keepingChoices: true)
+            }
+        }
+        deviceRevokeObserver = NotificationCenter.default.addObserver(forName: LinkedDevicesService.didRevokeCurrentDevice, object: nil, queue: .main) { _ in
+            Task { @MainActor in
+                let model = AppModel.shared
+                guard model.onboardingComplete, !UITestSupport.isDemo, !DemoMode.isActive else { return }
+                ToastCenter.shared.show(.failure, "Signed out", detail: "This device was removed from your library.")
                 model.reset(keepingChoices: true)
             }
         }
@@ -87,6 +111,7 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.set(true, forKey: Prefs.Key.introDone)
         introDone = true
         turningOnBackup = false
+        showStorageChooser = false
         onboardingComplete = true
         needsSignIn = false
         LockedFolderStore.shared.reloadForLibrary()
@@ -125,25 +150,47 @@ final class AppModel: ObservableObject {
     /// The wipe `reset()` started. It can still be running while the welcome screen is up.
     private var resetTask: Task<Void, Never>?
 
-    /// Shows the welcome screen at once, then wipes in the background. Waiting for the wipe first left Settings on
-    /// screen for seconds, because signing out waits for Telegram to answer.
-    func reset(keepingChoices: Bool = false) {
+    /// Signs out smoothly: stops background polling, wipes local index/caches/Keychain first (after any
+    /// presenting sheet finishes dismissing), then performs ONE clean animated transition to the signed-out
+    /// state while slower TDLib network teardown finishes in the background.
+    func reset(
+        keepingChoices: Bool = false,
+        afterSheetDismissal: Bool = false,
+        openStorageChooser: Bool = false
+    ) {
         TrashSync.shared.stopForegroundPolling()
         // Persist signed-out state synchronously so force-quitting during the async wipe never leaves the user signed in.
         UserDefaults.standard.set(false, forKey: Prefs.Key.onboardingComplete)
         LockedFolderStore.shared.lockSession()
-        onboardingComplete = false
-        needsSignIn = false
-        turningOnBackup = false
-        showFreeUpSpace = false
-        selectedTab = .gallery
-        sessionId = UUID()
+        let keepIntro = introDone
         let previous = resetTask
         resetTask = Task {
             await previous?.value
-            await AppEnvironment.shared.resetEverything(keepingChoices: keepingChoices)
-            // The wipe clears every setting; someone who has seen the welcome pages lands on their photos, not on them.
-            if self.introDone { UserDefaults.standard.set(true, forKey: Prefs.Key.introDone) }
+            if afterSheetDismissal {
+                // Let the Settings sheet complete its native iOS slide-down before tearing down the root TabView.
+                try? await Task.sleep(for: .milliseconds(280))
+            }
+            await AppEnvironment.shared.resetEverything(
+                keepingChoices: keepingChoices,
+                preserveIntroDone: keepIntro
+            ) { [weak self] in
+                guard let self else { return }
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    self.onboardingComplete = false
+                    self.needsSignIn = false
+                    self.turningOnBackup = false
+                    self.showStorageChooser = false
+                    self.showFreeUpSpace = false
+                    self.selectedTab = .gallery
+                    self.sessionId = UUID()
+                }
+                if openStorageChooser {
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .milliseconds(350))
+                        self?.openStorageChooser()
+                    }
+                }
+            }
         }
     }
 

@@ -118,6 +118,10 @@ final class GalleryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
     @Published private(set) var loaded = false
     /// Bumped on every reload, so views can recompute derived data without comparing entries.
     @Published private(set) var revision = 0
+    /// Entries updated in-place on the most recent incremental refresh (e.g. 1–5 backup badge updates).
+    /// Non-empty when structure (`sectionIds` and entry order) did NOT change, allowing `NativePhotoGrid` to
+    /// patch only those K entries in O(K) instead of rebuilding a 27k-entry dictionary on every upload.
+    private(set) var lastPatchedEntries: [GalleryEntry] = []
     /// Bumped whenever `sections` changes (reload or regrouping), for views that mirror them.
     @Published private(set) var sectionsRevision = 0
     /// Bumped whenever Locked Folder filtering changes `entries`, so derived views purge locked items immediately
@@ -336,13 +340,68 @@ final class GalleryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
         }
         let old = loaded ? (entries: self.entries, allEntries: self.allEntries, sections: self.sections) : nil
         let started = Date()
-        let result = await Task.detached(priority: .userInitiated) { () -> (all: [GalleryEntry], visible: [GalleryEntry], sections: [GallerySection])? in
-            let merged = await source.entries(applying: changes)
+        let result = await Task.detached(priority: .userInitiated) { () -> (all: [GalleryEntry], visible: [GalleryEntry], sections: [GallerySection], patched: [GalleryEntry])? in
+            let outcome = await source.entries(applying: changes)
+            if !outcome.changed && old != nil { return nil }
+            let merged = outcome.entries
+            // Ultra-fast O(K) path when only 1–5 known entries changed status (e.g. during active backup) and no
+            // locked items are affected: patch `old.entries` and the 1–2 affected sections without scanning 27k items.
+            if let old, !outcome.patchedIds.isEmpty, old.entries.count == merged.count {
+                let anyLocked = outcome.patchedIds.contains { idx in
+                    guard idx < merged.count else { return true }
+                    let e = merged[idx]
+                    if e.item?.locked == true { return true }
+                    if let id = e.item?.id, syncedLocked.contains(id) { return true }
+                    if let local = e.asset?.localIdentifier, pendingLocked.contains(local) { return true }
+                    return pendingLocked.contains(e.id)
+                }
+                if !anyLocked {
+                    var visible = old.entries
+                    var patched: [GalleryEntry] = []
+                    patched.reserveCapacity(outcome.patchedIds.count)
+                    var structureSame = true
+                    for idx in outcome.patchedIds {
+                        guard idx < visible.count && idx < merged.count && visible[idx].id == merged[idx].id && visible[idx].date == merged[idx].date else {
+                            structureSame = false
+                            break
+                        }
+                        if visible[idx] != merged[idx] {
+                            visible[idx] = merged[idx]
+                            patched.append(merged[idx])
+                        }
+                    }
+                    if structureSame {
+                        if patched.isEmpty { return nil }
+                        var updatedSections = old.sections
+                        // Update only the sections containing the patched indices.
+                        var remaining = Set(outcome.patchedIds)
+                        var offset = 0
+                        for sIdx in updatedSections.indices where !remaining.isEmpty {
+                            let count = updatedSections[sIdx].entries.count
+                            let end = offset + count
+                            let hits = remaining.filter { $0 >= offset && $0 < end }
+                            if !hits.isEmpty {
+                                var secEntries = updatedSections[sIdx].entries
+                                for globalIdx in hits {
+                                    secEntries[globalIdx - offset] = visible[globalIdx]
+                                    remaining.remove(globalIdx)
+                                }
+                                updatedSections[sIdx] = GallerySection(id: updatedSections[sIdx].id, title: updatedSections[sIdx].title, entries: secEntries)
+                            }
+                            offset = end
+                        }
+                        return (merged, visible, updatedSections, patched)
+                    }
+                }
+            }
+
             let visible = Self.filterVisible(merged, syncedLocked: syncedLocked, pendingLocked: pendingLocked)
             // Nothing visible changed (e.g. an upload checkpoint): keep the grid as it is, no re-render.
-            if let old, old.entries == visible, old.allEntries == merged, visible.isEmpty == old.sections.isEmpty { return nil }
+            if let old, old.entries == visible, old.allEntries == merged, visible.isEmpty == old.sections.isEmpty {
+                return nil
+            }
             let sections = old.flatMap { Self.sections($0.sections, refilledFrom: $0.entries, with: visible) }
-            return (merged, visible, sections ?? Self.group(visible, grouping: grouping))
+            return (merged, visible, sections ?? Self.group(visible, grouping: grouping), [])
         }.value
         // Measure completion time and duration *after* the work finishes so a slow merge doesn't immediately
         // re-trigger after 0.15 s in a back-to-back CPU loop.
@@ -355,18 +414,22 @@ final class GalleryModel: NSObject, ObservableObject, PHPhotoLibraryChangeObserv
             appLog(String(format: "Timeline refresh (%@) took %.0f ms for %d entries", changes.everything ? "full" : "changes",
                           took * 1000, result?.visible.count ?? self.entries.count))
         }
-        guard let (all, visible, sections) = result else { return }
+        guard let (all, visible, sections, patched) = result else { return }
         self.allEntries = all
         // A fresh timeline may hold locks from another device: re-read them in the background (it posts `didChange`,
         // which only refilters, when the set changed).
-        folder.refreshSyncedLockedIds()
+        if patched.isEmpty {
+            folder.refreshSyncedLockedIds()
+        }
         if folder.syncedLockedIds == syncedLocked, folder.pendingLocalIds == pendingLocked {
+            self.lastPatchedEntries = patched
             self.entries = visible
             self.sections = sections
             sectionsRevision += 1
             revision += 1
             loaded = true
         } else {
+            self.lastPatchedEntries = []
             // Locked set changed while the background pass ran: re-filter off the main actor before publishing
             // the first load so Collections/Memories/Search don't run once on an empty array.
             refilterLocked(initialLoad: !loaded)
@@ -543,19 +606,33 @@ actor TimelineSource {
     /// Photos linked to a backed-up item as copies of it (`LibraryStore.aliases`), by local identifier.
     private var aliases: [String: String] = [:]
     private var loaded = false
+    /// Cached last merged timeline + O(1) index by localIdentifier so single-photo backup status updates patch
+    /// 1–5 entries in < 2 ms instead of re-merging 27,000+ PHAssets every few seconds.
+    private var cachedMerged: [GalleryEntry] = []
+    private var cachedLocalIndex: [String: Int] = [:]
+    private var cachedCloudIds: Set<String> = []
 
-    /// Fast launch pass: reads the local SQLite library without waiting for PhotoKit's first IPC (which can take
-    /// 20+ s on macOS when `photolibraryd` warms up). Returns empty when there are no backed-up cloud items yet.
+    struct MergeOutcome: Sendable {
+        let entries: [GalleryEntry]
+        let changed: Bool
+        /// Non-empty when only these indices in `entries` were patched in place (no structural change).
+        let patchedIds: [Int]
+    }
+
+    /// Fast launch pass: reads only backed-up cloud items without decoding tens of thousands of queued rows or
+    /// waiting for PhotoKit's first IPC. Returns empty when there are no backed-up cloud items yet.
     func cloudEntriesOnly() -> [GalleryEntry] {
         let env = AppEnvironment.shared
-        guard let all = try? env.store.allItems(), !all.isEmpty else { return [] }
-        let ordered = OrderedItems(all)
+        guard let backedUp = try? env.store.items(status: .backedUp), !backedUp.isEmpty else { return [] }
+        let ordered = OrderedItems(backedUp)
         let localAliases = Dictionary(((try? env.store.aliases()) ?? []).map { ($0.localIdentifier, $0.itemId) }, uniquingKeysWith: { a, _ in a })
         return GalleryModel.merge(assets: [], items: ordered, aliases: localAliases)
     }
 
-    func entries(applying changes: Changes) -> [GalleryEntry] {
+    func entries(applying changes: Changes) -> MergeOutcome {
         let env = AppEnvironment.shared
+        var needsFullMerge = changes.everything || !loaded || !changes.photoChanges.isEmpty
+
         if changes.everything || !loaded {
             loadAssets()
             // A failed read must not stick: the next refresh reads everything again.
@@ -565,35 +642,104 @@ actor TimelineSource {
             } else {
                 loaded = false
             }
+            aliases = Dictionary(((try? env.store.aliases()) ?? []).map { ($0.localIdentifier, $0.itemId) }, uniquingKeysWith: { a, _ in a })
         } else {
             // Access taken away or newly granted in Settings: reload the local asset list.
             if (fetch != nil && !PhotoLibraryService.hasAccess) || (fetch == nil && PhotoLibraryService.hasAccess) {
                 loadAssets()
+                needsFullMerge = true
             }
+            var affectedLocalIds = Set<String>()
+            var touchesCloudOnly = false
             if !changes.itemIds.isEmpty {
+                for id in changes.itemIds {
+                    if let oldItem = items.item(id: id) {
+                        if let lid = oldItem.localIdentifier { affectedLocalIds.insert(lid) }
+                        else { touchesCloudOnly = true }
+                    }
+                    if cachedCloudIds.contains(id) { touchesCloudOnly = true }
+                }
                 // The changed ids are used up by this refresh; if they can't be read, only a full read can recover them.
                 if let fresh = try? env.store.items(ids: changes.itemIds) {
+                    var newlyRestoredLocalIds: [String] = []
+                    for item in fresh {
+                        if let lid = item.localIdentifier {
+                            affectedLocalIds.insert(lid)
+                            // Save to Photos updates `localIdentifier` in SQLite immediately after `performChanges`,
+                            // often before `PHPhotoLibraryChangeObserver` delivers the insert (or when PhotoKit omits
+                            // backdated inserts from `changeDetails`). Pull fresh assets now so the badge turns green.
+                            if cachedLocalIndex[lid] == nil {
+                                newlyRestoredLocalIds.append(lid)
+                            }
+                        } else {
+                            touchesCloudOnly = true
+                        }
+                    }
                     items.update(ids: changes.itemIds, fresh: fresh)
+                    if !newlyRestoredLocalIds.isEmpty,
+                       !env.photos.assets(localIdentifiers: newlyRestoredLocalIds).isEmpty {
+                        loadAssets()
+                        needsFullMerge = true
+                    }
                 } else {
                     loaded = false
+                    needsFullMerge = true
                 }
             }
             for change in changes.photoChanges { apply(change) }
+
+            // Fast O(K) in-place patch when only known local items changed status/metadata (e.g. during backup).
+            if !needsFullMerge && !touchesCloudOnly && !cachedMerged.isEmpty && !affectedLocalIds.isEmpty {
+                var patchedIndices: [Int] = []
+                var canPatchAll = true
+                for lid in affectedLocalIds {
+                    guard let idx = cachedLocalIndex[lid], idx < cachedMerged.count else {
+                        canPatchAll = false
+                        break
+                    }
+                    let oldEntry = cachedMerged[idx]
+                    let updatedItem = items.item(localIdentifier: lid) ?? aliases[lid].flatMap { items.item(id: $0) }
+                    if oldEntry.item != updatedItem {
+                        cachedMerged[idx] = GalleryEntry(id: oldEntry.id, date: oldEntry.date, asset: oldEntry.asset, item: updatedItem)
+                        patchedIndices.append(idx)
+                    }
+                }
+                if canPatchAll {
+                    return MergeOutcome(entries: cachedMerged, changed: !patchedIndices.isEmpty, patchedIds: patchedIndices)
+                }
+            }
+            // Refresh aliases before a full merge so newly linked copies pick up their badge at once.
+            aliases = Dictionary(((try? env.store.aliases()) ?? []).map { ($0.localIdentifier, $0.itemId) }, uniquingKeysWith: { a, _ in a })
         }
-        // A small table; read each time, so a copy linked during a backup gets its badge at once.
-        aliases = Dictionary(((try? env.store.aliases()) ?? []).map { ($0.localIdentifier, $0.itemId) }, uniquingKeysWith: { a, _ in a })
+
         // Newest first, like the store, so the item kept for a photo with two items is always the same one.
-        return GalleryModel.merge(assets: assets, items: items, aliases: aliases)
+        let merged = GalleryModel.merge(assets: assets, items: items, aliases: aliases)
+        cachedMerged = merged
+        var localIdx: [String: Int] = [:]
+        localIdx.reserveCapacity(assets.count)
+        var cloudIds = Set<String>()
+        for (i, entry) in merged.enumerated() {
+            if let lid = entry.asset?.localIdentifier {
+                localIdx[lid] = i
+            } else if let cid = entry.item?.id {
+                cloudIds.insert(cid)
+            }
+        }
+        cachedLocalIndex = localIdx
+        cachedCloudIds = cloudIds
+        return MergeOutcome(entries: merged, changed: true, patchedIds: [])
     }
 
     private func loadAssets() {
         guard PhotoLibraryService.hasAccess else { fetch = nil; assets = []; return }
-        let result = AppEnvironment.shared.photos.fetchAllAssets()
-        var list: [PHAsset] = []
-        list.reserveCapacity(result.count)
-        result.enumerateObjects { asset, _, _ in list.append(asset) }
-        fetch = result
-        assets = list
+        autoreleasepool {
+            let result = AppEnvironment.shared.photos.fetchAllAssets()
+            var list: [PHAsset] = []
+            list.reserveCapacity(result.count)
+            result.enumerateObjects { asset, _, _ in list.append(asset) }
+            fetch = result
+            assets = list
+        }
     }
 
     private func apply(_ change: PHChange) {

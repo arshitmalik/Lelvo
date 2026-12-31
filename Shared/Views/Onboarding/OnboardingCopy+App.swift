@@ -11,14 +11,14 @@ extension OnboardingCopy {
         if let spec, !spec.isEmpty {
             kinds = StorageKind.parseList(spec)
         } else {
-            kinds = OnboardingCopy.releaseKinds
+            kinds = PlusStore.offered ? [.telegram, .drive, .dropbox, .onedrive] : OnboardingCopy.releaseKinds
         }
         #else
-        let kinds = OnboardingCopy.releaseKinds
+        let kinds: [StorageKind] = PlusStore.offered ? [.telegram, .drive, .dropbox, .onedrive] : OnboardingCopy.releaseKinds
         #endif
-        // Searching for things in a photo ("beach") needs Pro, so the line about it shows only once Pro can be bought
-        // (store-policy finding F3). Plus and Lelvo Cloud can't be bought yet.
+        // Searching for things in a photo ("beach") needs Plus, so the line about it shows only once Plus can be bought
+        // (store-policy finding F3). Lelvo Cloud (Pro) is not on sale yet.
         return OnboardingCopy(kinds: kinds, deviceName: Device.name, isMac: Device.isMac,
-                              thingsSearch: ProStore.offered, plusOnSale: false, proOnSale: false)
+                              thingsSearch: PlusStore.offered && PlusReleaseFlags.smartSearch, plusOnSale: PlusStore.offered, proOnSale: false)
     }()
 }

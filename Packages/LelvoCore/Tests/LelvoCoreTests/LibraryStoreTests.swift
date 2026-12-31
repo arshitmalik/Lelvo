@@ -120,7 +120,7 @@ import LelvoCore
         sqlite3_close(db)
 
         let upgraded = try LibraryStore(url: url)
-        #expect(upgraded.schemaVersion == 10)
+        #expect(upgraded.schemaVersion == 11)
         #expect(try upgraded.allItems().map(\.filename).sorted() == ["IMG_1.HEIC", "IMG_2.HEIC", "IMG_3.HEIC"])
         #expect(upgraded.meta("k") == "v")
         #expect(try upgraded.photosFavorites() == ["x": true])
@@ -128,7 +128,7 @@ import LelvoCore
         try upgraded.ignoreAsset(localIdentifier: "L3", reason: "Can't be read", modifiedAt: Date(timeIntervalSince1970: 1_700_000_000))
         // And it keeps working after another open.
         let reopened = try LibraryStore(url: url)
-        #expect(reopened.schemaVersion == 10)
+        #expect(reopened.schemaVersion == 11)
         #expect(try reopened.ignoredAssets().map(\.localIdentifier) == ["L3"])
     }
 
@@ -145,7 +145,7 @@ import LelvoCore
         sqlite3_close(db)
 
         let upgraded = try LibraryStore(url: url)
-        #expect(upgraded.schemaVersion == 10)
+        #expect(upgraded.schemaVersion == 11)
         #expect(try upgraded.allItems().count == 2)
         var check: OpaquePointer?
         #expect(sqlite3_open(url.path, &check) == SQLITE_OK)
@@ -205,7 +205,7 @@ import LelvoCore
         let url = tempURL()
         defer { remove(url) }
         let store = try LibraryStore(url: url)
-        #expect(store.schemaVersion == 10)
+        #expect(store.schemaVersion == 11)
         try store.setSearch(key: "A", stamp: "1", words: "beach sunset", things: ["beach", "sunset_sunrise"], score: 0.4)
         try store.setSearch(key: "C", stamp: "1", words: "receipt", utility: true)
         #expect(try store.photoFacts()["A"] == .init(things: ["beach", "sunset_sunrise"], score: 0.4, utility: false))
@@ -461,5 +461,44 @@ import LelvoCore
         try store.delete(id: cloud.id)
         #expect(store.thumbHash(itemId: cloud.id) == nil)
         #expect(try store.hasAnyCloudParts() == false)
+    }
+
+    @Test func deduplicateQueuedItemsRemovesDuplicateRowsSafely() throws {
+        let store = try LibraryStore(url: nil)
+
+        var q1a = MediaItem(localIdentifier: "L1", sha256: "", filename: "IMG_1.HEIC", kind: .photo, creationDate: Date(timeIntervalSince1970: 100), fileSize: 0, status: .queued)
+        var q1b = MediaItem(localIdentifier: "L1", sha256: "abc", filename: "IMG_1.HEIC", kind: .photo, creationDate: Date(timeIntervalSince1970: 100), fileSize: 0, status: .queued)
+        q1b.chosen = true
+        let q1c = MediaItem(localIdentifier: "L1", sha256: "", filename: "IMG_1.HEIC", kind: .photo, creationDate: Date(timeIntervalSince1970: 100), fileSize: 0, status: .queued)
+        q1a.chosen = false
+
+        let b2 = MediaItem(localIdentifier: "L2", sha256: "h2", filename: "IMG_2.HEIC", kind: .photo, creationDate: Date(timeIntervalSince1970: 200), fileSize: 10, status: .backedUp)
+        let q2Stray = MediaItem(localIdentifier: "L2", sha256: "", filename: "IMG_2.HEIC", kind: .photo, creationDate: Date(timeIntervalSince1970: 200), fileSize: 0, status: .queued)
+        var q2Partial = MediaItem(localIdentifier: "L2", sha256: "h2b", filename: "IMG_2.HEIC", kind: .photo, creationDate: Date(timeIntervalSince1970: 200), fileSize: 10, status: .queued)
+        q2Partial.cloudParts = ["o": [RemoteFile(messageId: 42, fileId: "f", fileUniqueId: "u", size: 10)]]
+
+        let q3 = MediaItem(localIdentifier: "L3", sha256: "", filename: "IMG_3.HEIC", kind: .photo, creationDate: Date(timeIntervalSince1970: 300), fileSize: 0, status: .queued)
+
+        try store.upsert([q1a, q1b, q1c, b2, q2Stray, q2Partial, q3])
+
+        let removed = try store.deduplicateQueuedItems()
+        #expect(removed == 3)
+        #expect(try store.deduplicateQueuedItems() == 0)
+
+        let remainingIds = Set(try store.allItems().map(\.id))
+        #expect(remainingIds == Set([q1b.id, b2.id, q2Partial.id, q3.id]))
+    }
+
+    @Test func reopeningStoreHealsExistingDuplicateQueuedRows() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("lelvo-dedupe-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let store = try LibraryStore(url: url)
+        let a = MediaItem(localIdentifier: "DUP-1", sha256: "", filename: "a.heic", kind: .photo, creationDate: Date(timeIntervalSince1970: 10), fileSize: 0, status: .queued)
+        let b = MediaItem(localIdentifier: "DUP-1", sha256: "", filename: "a.heic", kind: .photo, creationDate: Date(timeIntervalSince1970: 10), fileSize: 0, status: .queued)
+        try store.upsert([a, b])
+        #expect(try store.counts()[.queued] == 2)
+
+        let reopened = try LibraryStore(url: url)
+        #expect(try reopened.counts()[.queued] == 1)
     }
 }

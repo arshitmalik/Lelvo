@@ -2,15 +2,18 @@ import SwiftUI
 
 struct RootView: View {
     @EnvironmentObject private var model: AppModel
-    @EnvironmentObject private var activity: BackupActivity
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(Prefs.Key.keepAwakeDuringBackup) private var keepAwake = true
+    @State private var backupRunning = BackupActivity.shared.isRunning
+    @State private var backupBusy = BackupActivity.shared.isRunning || BackupActivity.shared.isStarting
     @StateObject private var gallery = GalleryModel()
     @StateObject private var memories = MemoriesModel()
     @StateObject private var collections = CollectionsModel()
     @StateObject private var search = SearchModel()
     @AppStorage(Prefs.Key.communityNoteShown) private var communityNoteShown = false
+    @AppStorage(Prefs.Key.howBackupWorksShown) private var howBackupWorksShown = false
     @State private var showingCommunityNote = false
+    @State private var showingHowBackupWorks = false
     @State private var communityNoteHeight: CGFloat = 640
     /// Telegram was picked in the chooser; its sign-in opens once the chooser has gone.
     @State private var signInAfterChooser = false
@@ -55,7 +58,7 @@ struct RootView: View {
                     gallery.setTimelineVisible(model.selectedTab != .backup && phase == .active)
                     if phase == .background, model.selectedTab != .search { search.trimMemory() }
                 }
-                .onChange(of: activity.isRunning || activity.isStarting, initial: true) { _, busy in
+                .onChange(of: backupBusy, initial: true) { _, busy in
                     gallery.setBackupActive(busy)
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
@@ -73,7 +76,7 @@ struct RootView: View {
                         _ = await (m, c)
                     }
                 }
-                .task(id: DerivedRefreshKey(revision: gallery.revision, tab: model.selectedTab, backupActive: activity.isRunning || activity.isStarting)) {
+                .task(id: DerivedRefreshKey(revision: gallery.revision, tab: model.selectedTab, backupActive: backupBusy)) {
                     guard gallery.loaded else { return }
                     let tab = model.selectedTab
                     let entries = gallery.entries, rev = gallery.revision
@@ -91,17 +94,8 @@ struct RootView: View {
                 .fullScreenCover(isPresented: $model.needsSignIn) {
                     OnboardingView(signInOnly: true, forcedStorageKind: .telegram).environmentObject(model)
                 }
-                .sheet(isPresented: $model.showStorageChooser, onDismiss: {
-                    if signInAfterChooser { signInAfterChooser = false; model.turningOnBackup = true }
-                }) {
-                    StorageChooserSheet { kind in
-                        model.chosenStorage = kind
-                        signInAfterChooser = kind == .telegram || kind == .drive
-                        model.showStorageChooser = false
-                    }
-                }
                 .fullScreenCover(isPresented: $model.turningOnBackup) {
-                    OnboardingView(signInOnly: true) { model.turningOnBackup = false }.environmentObject(model)
+                    OnboardingView(signInOnly: true, onLeave: { model.turningOnBackup = false }).environmentObject(model)
                 }
                 // Once, a moment after the photos first show: someone who just signed in sees their library working
                 // before being asked anything. Marked seen only when closed, so a killed app shows it again.
@@ -117,13 +111,28 @@ struct RootView: View {
                     try? await Task.sleep(for: .seconds(3))
                     if !Task.isCancelled, !model.needsSignIn { showingCommunityNote = true }
                 }
-                .sheet(isPresented: $showingCommunityNote, onDismiss: { communityNoteShown = true }) {
-                    CommunityNoteView(onClose: { showingCommunityNote = false }, onHeight: { communityNoteHeight = $0 })
-                        .presentationDetents([.height(communityNoteHeight), .large])
-                        // Solid: a part-height sheet is see-through glass on iOS 26, and the text over bright photos
-                        // was hard to read.
-                        .presentationBackground(Color(uiColor: .systemBackground))
-                        .presentationDragIndicator(.visible)
+                .background {
+                    Color.clear
+                        .sheet(isPresented: $showingHowBackupWorks, onDismiss: { howBackupWorksShown = true }) {
+                            HowBackupWorksSheet()
+                                .presentationDetents([.large])
+                        }
+                }
+                .task(id: model.onboardingComplete) {
+                    guard model.onboardingComplete, !howBackupWorksShown, !DemoMode.isActive, !UITestSupport.isRunning, !model.needsSignIn else { return }
+                    try? await Task.sleep(for: .seconds(1.2))
+                    if !Task.isCancelled, !model.needsSignIn, !showingCommunityNote { showingHowBackupWorks = true }
+                }
+                .background {
+                    Color.clear
+                        .sheet(isPresented: $showingCommunityNote, onDismiss: { communityNoteShown = true }) {
+                            CommunityNoteView(onClose: { showingCommunityNote = false }, onHeight: { communityNoteHeight = $0 })
+                                .presentationDetents([.height(communityNoteHeight), .large])
+                                // Solid: a part-height sheet is see-through glass on iOS 26, and the text over bright photos
+                                // was hard to read.
+                                .presentationBackground(Color(uiColor: .systemBackground))
+                                .presentationDragIndicator(.visible)
+                        }
                 }
             } else {
                 OnboardingView()
@@ -131,11 +140,23 @@ struct RootView: View {
         }
         .motion(Motion.standard, value: model.onboardingComplete)
         .motion(Motion.standard, value: model.introDone)
+        // Attached directly to RootView (not inside TabView's `.background { Color.clear }`) so SwiftUI never loses the
+        // sheet's UIKit presentation host after sign-out rebuilds RootView via `.id(model.sessionId)`.
+        .sheet(isPresented: $model.showStorageChooser, onDismiss: {
+            if signInAfterChooser { signInAfterChooser = false; model.turningOnBackup = true }
+        }) {
+            StorageChooserSheet { kind in
+                model.chosenStorage = kind
+                signInAfterChooser = kind != .lelvoCloud
+                model.showStorageChooser = false
+            }
+        }
 
         // Keep the screen awake anywhere in the app while a backup is actively running; when paused or finished,
         // the iPhone returns to its normal auto-lock setting.
-        .onChange(of: activity.isRunning, initial: true) { _, running in IdleTimerHold.set("backup", running && keepAwake) }
-        .onChange(of: keepAwake) { _, on in IdleTimerHold.set("backup", on && activity.isRunning) }
+        .background(BackupActivityRootBridge(isRunning: $backupRunning, isBusy: $backupBusy))
+        .onChange(of: backupRunning, initial: true) { _, running in IdleTimerHold.set("backup", running && keepAwake) }
+        .onChange(of: keepAwake) { _, on in IdleTimerHold.set("backup", on && backupRunning) }
         .onChange(of: scenePhase) { _, phase in
             debugLog("App lifecycle: scenePhase=\(phase)")
             if phase == .active { IdleTimerHold.reapply() }
@@ -151,6 +172,28 @@ private struct DerivedRefreshKey: Equatable {
     let revision: Int
     let tab: AppModel.Tab
     let backupActive: Bool
+}
+
+/// Isolates high-frequency `BackupActivity` progress ticks (`lanes`, bytes sent) from `RootView` so the
+/// root `TabView` and all 4 tabs do not re-render 10–20 times/sec during a large backup.
+private struct BackupActivityRootBridge: View {
+    @EnvironmentObject private var activity: BackupActivity
+    @ObservedObject private var multiCopy = MultiCopyService.shared
+    @Binding var isRunning: Bool
+    @Binding var isBusy: Bool
+
+    var body: some View {
+        let running = activity.isRunning || multiCopy.isRepairing
+        let busy = activity.isRunning || activity.isStarting || multiCopy.isRepairing || multiCopy.isStartingCopy
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onChange(of: running, initial: true) { _, newValue in
+                if isRunning != newValue { isRunning = newValue }
+            }
+            .onChange(of: busy, initial: true) { _, newValue in
+                if isBusy != newValue { isBusy = newValue }
+            }
+    }
 }
 
 private extension View {

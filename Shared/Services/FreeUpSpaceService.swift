@@ -10,7 +10,7 @@ final class FreeUpSpaceService: @unchecked Sendable {
     static let verificationLifetime: TimeInterval = 24 * 60 * 60
     /// Items verified within this window (e.g. right before tapping Remove) don't need a second item-by-item Telegram
     /// round-trip after `catchUp()` confirms the channel is current.
-    static let recentVerificationGrace: TimeInterval = 10 * 60
+    static let recentVerificationGrace: TimeInterval = 60
 
     enum DeleteProgress: Sendable, Equatable {
         case catchingUp
@@ -28,8 +28,15 @@ final class FreeUpSpaceService: @unchecked Sendable {
             $0.sizeClass == .normal && $0.localIdentifier != nil && $0.locked != true
         }
         let assets = env.photos.assets(localIdentifiers: items.compactMap(\.localIdentifier))
+        let primaryKey = env.library.location?.key ?? "default"
+        let secondarySnapshot = MultiCopyService.activeSecondarySnapshot(primaryKey: primaryKey, isPlus: PlusStore.isPlusSnapshot)
         return items.filter { item in
             guard let id = item.localIdentifier, let asset = assets[id] else { return false }
+            if let secondarySnapshot {
+                guard MultiCopyService.isItemProtectedOnSecondary(item, snapshot: secondarySnapshot) else {
+                    return false
+                }
+            }
             return !hasUnbackedChanges(item, asset: asset)
         }
     }
@@ -136,10 +143,22 @@ final class FreeUpSpaceService: @unchecked Sendable {
         }
         // Single batch PhotoKit lookup instead of fetching each asset one by one.
         let assetsById = env.photos.assets(localIdentifiers: current.compactMap(\.localIdentifier))
+        let primaryKey = env.library.location?.key ?? "default"
+        // Live verification against the secondary cloud right before deletion (AGENTS.md Rule 1).
+        let secondaryVerifiedIds = try await MultiCopyService.verifySecondaryItemsLive(
+            current,
+            primaryKey: primaryKey,
+            isPlus: PlusStore.isPlusSnapshot,
+            env: env
+        )
         var safe: [MediaItem] = []
         var confirmedCount = 0
         for item in current {
             guard (!requireFreshVerification || isFreshlyVerified(item)), item.sizeClass == .normal, item.status == .backedUp else { continue }
+            if let secondaryVerifiedIds, !secondaryVerifiedIds.contains(item.id) {
+                AppLog.shared.warn("Free up space: kept \(item.filename), it couldn't be confirmed in the second copy just now")
+                continue
+            }
             guard let id = item.localIdentifier, let asset = assetsById[id],
                   !hasUnbackedChanges(item, asset: asset) else { continue }
             if !isJustVerified(item) {

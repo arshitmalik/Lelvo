@@ -14,6 +14,8 @@ import app.lelvo.core.backup.PhotoChangeScan
 import app.lelvo.core.backup.RunStopCause
 import app.lelvo.core.backup.RunStopClassifier
 import app.lelvo.core.backup.ScreenCopyPolicy
+import app.lelvo.core.backup.SelectiveBackupRules
+import app.lelvo.core.backup.SmartCleanupPolicy
 import app.lelvo.core.backup.TelegramErrorClassifier
 import app.lelvo.core.backup.TelegramErrorKind
 import app.lelvo.core.format.ThumbHash
@@ -159,6 +161,7 @@ class BackupEngine(
     private val linker: PhotoLinker,
     private val prefs: Prefs,
     private val reader: app.lelvo.data.media.MediaReader,
+    private val isPlus: () -> Boolean = { true },
 ) {
     private val app = context.applicationContext
     val phone = PhoneFiles(app)
@@ -207,6 +210,8 @@ class BackupEngine(
 
     private val _activity = MutableStateFlow(BackupActivity())
     val activity: StateFlow<BackupActivity> = _activity
+    /** Optional hook invoked after a backup run uploads new items (triggers Plus Multi-Copy mirroring). */
+    @Volatile var onUploaded: (() -> Unit)? = null
     private val rates = HashMap<String, Pair<String, TransferRate>>()
 
     private val gate = Any()
@@ -317,12 +322,25 @@ class BackupEngine(
     private fun selected(isVideo: Boolean, createdAt: Long?, bucketId: String?, bucketName: String?, relativePath: String?): Boolean {
         val from = prefs.dateFrom
         val albums = prefs.albumIds
+        val rules = prefs.selectiveBackupRules()
+        val isScreenRec = isVideo && (
+            SelectiveBackupRules.isScreenRecordingFolder(bucketName) ||
+                SelectiveBackupRules.isScreenRecordingFolder(relativePath)
+            )
+        val folders = listOfNotNull(bucketName, relativePath)
+        val skippedByPlusRules = rules.shouldSkip(
+            isPlus = isPlus(),
+            isScreenshot = false, // Screenshots are already controlled by the Free includeScreenshots toggle below.
+            isScreenRecording = isScreenRec,
+            albumOrFolderNames = folders,
+        )
         return when (prefs.mediaFilter) {
             Prefs.MediaFilter.Photos -> !isVideo
             Prefs.MediaFilter.Videos -> isVideo
             Prefs.MediaFilter.All -> true
         } && (prefs.backupVideos || !isVideo) &&
             (prefs.includeScreenshots || !isScreenshot(bucketName, relativePath)) &&
+            !skippedByPlusRules &&
             (from == null || (createdAt ?: Long.MAX_VALUE) >= from) &&
             when (prefs.albumMode) {
                 Prefs.AlbumMode.All -> true
@@ -332,7 +350,8 @@ class BackupEngine(
     }
 
     private fun isScreenshot(bucketName: String?, relativePath: String?) =
-        bucketName.equals("Screenshots", ignoreCase = true) || relativePath?.contains("Screenshots", ignoreCase = true) == true
+        SmartCleanupPolicy.isScreenshotBucket(bucketName) ||
+            relativePath?.contains("Screenshots", ignoreCase = true) == true
 
     /** Queued items an automatic run would upload, including ones left "uploading" by a killed process. */
     suspend fun readyCount(): Int = withContext(Dispatchers.IO) {
@@ -341,8 +360,11 @@ class BackupEngine(
         if (prefs.autoBackup) totals.uploadable else totals.chosenUploadable
     }
 
+    /** Serializes enqueue operations so concurrent manual "Back up" taps and auto-scans can't insert duplicate queued rows. */
+    private val enqueueMutex = Mutex()
+
     /** Adds phone photos the selection covers and the index doesn't know as queued items. */
-    suspend fun enqueueNew(): Int {
+    suspend fun enqueueNew(): Int = enqueueMutex.withLock {
         val known = store.knownLocalIds() + store.offBackupLocalIds()
         val freshIds = ArrayList<String>()
         phone.forEachLight { id, video, created, bucket, name, path ->
@@ -350,29 +372,33 @@ class BackupEngine(
         }
         val fresh = phone.files(freshIds).values.map(::makeItem)
         store.upsert(fresh)
-        return fresh.size
+        fresh.size
     }
 
     /** "Back up" on chosen photos: queued whatever the selection says, failed ones retried. */
     suspend fun enqueue(localIds: List<String>): Int {
-        val files = phone.files(localIds)
+        val uniqueIds = localIds.distinct()
+        if (uniqueIds.isEmpty()) return 0
         val out = ArrayList<LibraryItem>()
         var already = 0
-        for (id in localIds) {
-            store.allowBackup(id)
-            val existing = store.itemForPhone(id)
-            if (existing != null) {
-                // Never overwrite an in-flight upload, backed-up, or trashed item with a stale snapshot.
-                if (existing.status == ItemStatus.BackedUp || existing.status == ItemStatus.Trashed || existing.status == ItemStatus.Uploading) {
-                    already++
-                    continue
+        enqueueMutex.withLock {
+            val files = phone.files(uniqueIds)
+            for (id in uniqueIds) {
+                store.allowBackup(id)
+                val existing = store.itemForPhone(id)
+                if (existing != null) {
+                    // Never overwrite an in-flight upload, backed-up, or trashed item with a stale snapshot.
+                    if (existing.status == ItemStatus.BackedUp || existing.status == ItemStatus.Trashed || existing.status == ItemStatus.Uploading) {
+                        already++
+                        continue
+                    }
+                    out += (if (existing.status == ItemStatus.Failed) existing.reduced(JobEvent.Retry) else existing).copy(chosen = true)
+                } else {
+                    files[id]?.let { out += makeItem(it).copy(chosen = true) }
                 }
-                out += (if (existing.status == ItemStatus.Failed) existing.reduced(JobEvent.Retry) else existing).copy(chosen = true)
-            } else {
-                files[id]?.let { out += makeItem(it).copy(chosen = true) }
             }
+            store.upsert(out)
         }
-        store.upsert(out)
         // If a backup is already running (e.g. automatic backup), move manually chosen items to the front of its queue.
         if (out.isNotEmpty()) {
             val active = synchronized(gate) { activeQueue }
@@ -487,6 +513,14 @@ class BackupEngine(
     suspend fun run(userStarted: Boolean, includeNew: Boolean, deadlineMs: Long? = null): Summary = withContext(Dispatchers.IO) {
         if (userStarted) prefs.backupPaused = false
         else if (prefs.backupPaused) return@withContext Summary(error = "Backup is paused. Open Lelvo and tap Back up now to resume.", blockedByRule = true)
+        else if (prefs.selectiveBackupRules().isQuietHour(
+                hour = java.time.LocalTime.now().hour,
+                isPlus = isPlus(),
+            )
+        ) {
+            AppLog.info("Automatic backup paused for quiet hours")
+            return@withContext Summary(error = "Paused for quiet hours.", blockedByRule = true)
+        }
         blocker()?.let { reason ->
             // A tap must say why nothing happens, or the button looks broken.
             return@withContext finish(Summary(error = reason.text, blockedByRule = true), started = false, announce = userStarted)
@@ -508,6 +542,8 @@ class BackupEngine(
             runCatching { scanner.scan(full = false) }.onFailure { if (it is CancellationException) throw it }
             _activity.update { it.copy(message = "Checking your photos…") }
             runCatching { linker.relink() }
+            val deduped = store.deduplicateQueuedItems()
+            if (deduped > 0) AppLog.info("Removed $deduped duplicate queued items")
             dropDeletedQueuedItems()
             if (includeNew || prefs.autoBackup) {
                 val t = System.currentTimeMillis()
@@ -591,7 +627,10 @@ class BackupEngine(
                 uploadedVideos = counter.videos, partsSaved = partsThisRun.get(),
                 stoppedByTime = stoppedByTime.get(), blockedByRule = blocked != null || stopped != null,
             )
-            if (summary.uploaded > 0) prefs.lastBackupAt = System.currentTimeMillis()
+            if (summary.uploaded > 0) {
+                prefs.lastBackupAt = System.currentTimeMillis()
+                onUploaded?.invoke()
+            }
             AppLog.info("Backup run finished: ${summary.text}")
             finish(summary, started = true, announce = userStarted)
         } catch (e: CancellationException) {
@@ -846,7 +885,7 @@ class BackupEngine(
             if (!item.hasCloudParts && item.sha256.isNotEmpty() && item.assetModifiedAt != null && item.assetModifiedAt == file.modifiedAt) {
                 store.items(item.sha256).firstOrNull { it.id != item.id && it.status == ItemStatus.BackedUp }?.let { twin ->
                     link(item, localId, twin)
-                    AppLog.info("${item.filename} is already backed up (stored hash, not read again)")
+                    AppLog.info("${item.kind.code} (${item.fileSize shr 10} KB) is already backed up (stored hash, not read again)")
                     // A photo locked while only on this phone gets its lock note on the copy already backed up.
                     onItemBackedUp?.invoke(twin.copy(localId = localId))
                     return Outcome.Duplicate
@@ -856,12 +895,12 @@ class BackupEngine(
             val partLimit = if (library.usesTelegram) uploads.uploadLimit() else DriveFormat.PART_LIMIT
             val needed = UploadNames.spaceNeeded(listOf(file.size), partLimit) + UploadNames.SPACE_MARGIN
             if (free < needed) {
-                AppLog.info("Not enough space to back up ${item.filename}: needs ${needed shr 20} MB, ${free shr 20} MB free")
+                AppLog.info("Not enough space to back up ${item.kind.code} (${item.fileSize shr 10} KB): needs ${needed shr 20} MB, ${free shr 20} MB free")
                 throw NotEnoughSpaceException(needed - free)
             }
             // A retry of an unchanged file reuses its hash: hashing a 3 GB video again took minutes of battery on iOS.
             val reuse = Dedupe.canReuseHashes(item, file.modifiedAt, file.size, null)
-            if (reuse) AppLog.info("Reusing the stored hash of ${item.filename} (unchanged since the last try)")
+            if (reuse) AppLog.info("Reusing the stored hash of ${item.kind.code} (${item.fileSize shr 10} KB) (unchanged since the last try)")
             val (hash, size) = if (reuse) item.sha256 to item.fileSize else currentCoroutineContext().let { ctx -> phone.hash(file) { ctx.ensureActive() } }
             if (!item.hasCloudParts) {
                 store.items(hash).firstOrNull { it.id != item.id && it.status == ItemStatus.BackedUp }?.let { twin ->
@@ -873,7 +912,7 @@ class BackupEngine(
                 if (!item.chosen && (store.isOffBackup(hash, null) || store.items(hash).any { it.id != item.id && it.status == ItemStatus.Trashed })) {
                     store.delete(item.id)
                     store.keepOffBackup(localId)
-                    AppLog.info("${item.filename} was deleted from your backup, so it wasn't uploaded again")
+                    AppLog.info("${item.kind.code} (${item.fileSize shr 10} KB) was deleted from your backup, so it wasn't uploaded again")
                     return Outcome.Skipped
                 }
             }
@@ -1134,7 +1173,7 @@ class BackupEngine(
             val size = copy.length()
             if (!ScreenCopyPolicy.isWorthKeeping(size, item.fileSize)) {
                 store.update(item.id) { it.copy(screenCopySkipped = true) }
-                AppLog.info("No screen copy for ${item.filename}: ${size shr 10} KB isn't much smaller than ${item.fileSize shr 10} KB")
+                AppLog.info("No screen copy for ${item.kind.code} (${item.fileSize shr 10} KB): ${size shr 10} KB isn't much smaller than ${item.fileSize shr 10} KB")
                 return false
             }
             val hash = PhoneFiles.hex(java.security.MessageDigest.getInstance("SHA-256").digest(copy.readBytes()))
@@ -1196,13 +1235,13 @@ class BackupEngine(
             val copy = encode(out)
             // Never upload a copy that doesn't show what the original shows (edited videos: the original's size isn't the edit's).
             if (!item.hasEdit && !VideoQualityPolicy.fastVersionMatches(item.width, item.height, copy.width, copy.height, allowTurned = true)) {
-                AppLog.warn("No fast version for ${item.filename}: it came out ${copy.width}×${copy.height} for a ${item.width}×${item.height} video")
+                AppLog.warn("No fast version for ${item.kind.code} (${item.fileSize shr 10} KB): it came out ${copy.width}×${copy.height} for a ${item.width}×${item.height} video")
                 throw FastVersionUnsupported("wrong shape")
             }
             val size = copy.file.length()
             if (!force && !StreamingCopyPolicy.isWorthKeeping(size, item.fileSize)) {
                 store.update(item.id) { it.copy(streamingCopySkipped = true) }
-                AppLog.info("No fast version for ${item.filename}: ${size shr 10} KB isn't much smaller than ${item.fileSize shr 10} KB")
+                AppLog.info("No fast version for ${item.kind.code} (${item.fileSize shr 10} KB): ${size shr 10} KB isn't much smaller than ${item.fileSize shr 10} KB")
                 return false
             }
             AppLog.info("Made a fast version (${copy.codec}, ${copy.width}×${copy.height}) in ${(System.currentTimeMillis() - started) / 1000} s")
@@ -1239,22 +1278,22 @@ class BackupEngine(
     private suspend fun noteFastVersionFailure(e: Exception, item: LibraryItem) {
         floodWaitSeconds(e)?.let { holdFor(it) }
         if (e is StorageError || e is TelegramException) {
-            AppLog.warn("Fast version of ${item.filename} will be retried: ${e::class.simpleName}")
+            AppLog.warn("Fast version of ${item.kind.code} (${item.fileSize shr 10} KB) will be retried: ${e::class.simpleName}")
             return
         }
         if (e is FastVersionUnsupported) store.update(item.id) { it.copy(streamingCopySkipped = true) }
-        AppLog.warn("No fast version for ${item.filename}${if (e is FastVersionUnsupported) "" else " yet"}: ${e::class.simpleName} ${e.message ?: ""}")
+        AppLog.warn("No fast version for ${item.kind.code} (${item.fileSize shr 10} KB)${if (e is FastVersionUnsupported) "" else " yet"}: ${e::class.simpleName} ${e.message ?: ""}")
     }
 
     /** A screen copy is optional: only a photo that can't be decoded is left alone from then on. */
     private suspend fun noteScreenCopyFailure(e: Exception, item: LibraryItem) {
         floodWaitSeconds(e)?.let { holdFor(it) }
         if (e is StorageError || e is TelegramException) {
-            AppLog.warn("Screen copy of ${item.filename} will be retried: ${e::class.simpleName}")
+            AppLog.warn("Screen copy of ${item.kind.code} (${item.fileSize shr 10} KB) will be retried: ${e::class.simpleName}")
             return
         }
         if (e is ScreenCopyUnreadable) store.update(item.id) { it.copy(screenCopySkipped = true) }
-        AppLog.warn("No screen copy for ${item.filename}${if (e is ScreenCopyUnreadable) "" else " yet"}: ${e::class.simpleName}")
+        AppLog.warn("No screen copy for ${item.kind.code} (${item.fileSize shr 10} KB)${if (e is ScreenCopyUnreadable) "" else " yet"}: ${e::class.simpleName}")
     }
 
     private fun deviceIsNearlyFull(): Boolean = FaultInjection.fakesDeviceFull || RunStopClassifier.diskFullStopsRun(

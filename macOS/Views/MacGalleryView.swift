@@ -37,7 +37,9 @@ struct MacGalleryView: View {
     /// The items the Delete choice (Remove from This Mac or Delete Everywhere) is open for.
     @State private var confirmDelete: [GalleryEntry] = []
     @State private var addingToAlbum: [GalleryEntry] = []
+    @State private var sharingEntries: [GalleryEntry] = []
     @State private var pendingRemoveFromPhone: [GalleryEntry] = []
+    @State private var showPlusPaywall = false
     @State private var commandToken: UUID?
     @State private var scrollRequest: String?
     @State private var scrollToken = 0
@@ -180,6 +182,13 @@ struct MacGalleryView: View {
                 Task { await MacActions.addToAlbum(entries, albumId: id, title: title, toast: toast) }
             }
         }
+        .sheet(isPresented: Binding(get: { !sharingEntries.isEmpty }, set: { if !$0 { sharingEntries = [] } })) {
+            let entries = sharingEntries
+            let defaultTitle = entries.count == 1
+                ? (entries.first?.item?.filename ?? "Shared photo")
+                : "\(entries.count) shared photos"
+            CreateShareLinkSheet(entries: entries, defaultTitle: defaultTitle)
+        }
         .sheet(isPresented: $showJumpToDate) {
             JumpToDateSheet(datesNewestFirst: flat.compactMap(\.date)) { fraction in
                 jumpToFraction(fraction)
@@ -197,6 +206,9 @@ struct MacGalleryView: View {
                 }
             )
             .frame(width: 380)
+        }
+        .sheet(isPresented: $showPlusPaywall) {
+            PlusPaywallView(context: .lockedFolder)
         }
     }
 
@@ -478,6 +490,12 @@ struct MacGalleryView: View {
                         .help("Save to Photos on this Mac")
                     }
                     Menu {
+                        if targets.count == 1, let single = targets.first, !single.isVideo {
+                            Button("Share Without Location & Info…", systemImage: "location.slash") {
+                                Task { await MacActions.safeShare(single, toast: toast) }
+                            }
+                            Divider()
+                        }
                         Button("Export…", systemImage: "square.and.arrow.down.on.square") { Task { await MacActions.export(targets, toast: toast) } }
                         Button("Export Unmodified Original…", systemImage: "doc.on.doc") { Task { await MacActions.export(targets, toast: toast, originals: true) } }
                         Divider()
@@ -537,6 +555,13 @@ struct MacGalleryView: View {
             return items
         }
         items.append(GridMenuItem(title: "Share…", symbol: "square.and.arrow.up") { Task { await MacActions.share(group, toast: toast) } })
+        if PlusStore.offered && PlusReleaseFlags.encryptedSharing,
+           StorageCapabilities.forKind(AppEnvironment.shared.library.location?.kind ?? .telegram).supportsPublicShareLinks
+            || GoogleSignIn.isSignedIn {
+            items.append(GridMenuItem(title: "Create Encrypted Link…", symbol: "link.badge.plus") {
+                sharingEntries = group
+            })
+        }
         items.append(GridMenuItem(title: group.count == 1 ? "Download" : "Download \(group.count) Items", symbol: "arrow.down.circle") {
             Task { await MacActions.download(group, toast: toast) }
         })
@@ -568,9 +593,9 @@ struct MacGalleryView: View {
         items.append(GridMenuItem(title: allFavorite ? "Unfavorite" : "Favorite", symbol: allFavorite ? "heart.slash" : "heart") {
             Task { await MacActions.setFavorite(group, !allFavorite, toast: toast) }
         })
-        if ProStore.offered { items.append(GridMenuItem(title: "Move to Locked Folder", symbol: "lock.fill") {
-            guard ProStore.shared.isPro else {
-                toast.show(.info, "Lelvo Pro", detail: "Locked folder is included with Pro. Open Settings → Lelvo Pro.")
+        if PlusStore.offered { items.append(GridMenuItem(title: "Move to Locked Folder", symbol: "lock.fill") {
+            guard PlusStore.shared.isPlus else {
+                showPlusPaywall = true
                 return
             }
             // Locking backs the photos up first; with no storage that would queue them for a library that doesn't exist.

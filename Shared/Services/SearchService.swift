@@ -147,21 +147,17 @@ final class SearchService: @unchecked Sendable {
         guard PhotoLibraryService.hasAccess || ((try? store.hasItems(status: .backedUp)) ?? false) else { return }
         let started = Date()
 
-        // What the timeline shows: phone photos, and cloud items not on this device. Locked Folder items are never
-        // indexed or cached for search.
+        // Policy guardrail (Telegram API 1.5 & Google Limited Use): on-device Vision ML runs ONLY on local
+        // device photos — never downloads cloud-only media from Telegram or Google Drive for ML indexing.
+        // Locked Folder items are never indexed or cached for search.
         let lockedLocal = await MainActor.run { LockedFolderStore.shared.pendingLocalIds }
             .union(((try? store.lockedItems()) ?? []).compactMap(\.localIdentifier))
-        var work: [(key: String, stamp: String, asset: PHAsset?, item: MediaItem?)] = []
-        var present = Set<String>()
+        var work: [(key: String, stamp: String, asset: PHAsset)] = []
         if PhotoLibraryService.hasAccess {
             photos.fetchAllAssets().enumerateObjects { a, _, _ in
-                present.insert(a.localIdentifier)
                 guard !lockedLocal.contains(a.localIdentifier) else { return }
-                work.append((a.localIdentifier, "p\(Int64(a.modificationDate?.timeIntervalSince1970 ?? 0))", a, nil))
+                work.append((a.localIdentifier, "p\(Int64(a.modificationDate?.timeIntervalSince1970 ?? 0))", a))
             }
-        }
-        for item in store.cloudOnlyItems(present: present) {
-            work.append(("cloud-\(item.id)", "c", nil, item))
         }
         let stamps = (try? store.searchStamps()) ?? [:]
         // Entries that are gone from the timeline leave the index.
@@ -177,16 +173,9 @@ final class SearchService: @unchecked Sendable {
         var lastNotice = Date()
         for entry in todo {
             if isCancelled() || Task.isCancelled || Self.isTooHot { break }
-            let image: CGImage?
-            if let asset = entry.asset {
-                image = await phoneImage(asset)
-            } else if let item = entry.item, let thumb = try? await media().thumbnail(for: item, urgent: false) {
-                image = Self.cgImage(thumb)
-            } else {
-                image = nil
-            }
+            let image = await phoneImage(entry.asset)
             guard let image else {
-                // No image yet (only in iCloud Photos on mobile data, or a thumbnail while offline): not marked as read,
+                // No image yet (only in iCloud Photos on mobile data): not marked as read,
                 // so a later pass tries again.
                 missing += 1
                 continue
@@ -219,6 +208,7 @@ final class SearchService: @unchecked Sendable {
             _status = (0, 0)
             places = nil
         }
+        try? FileManager.default.removeItem(at: placesURL)
         try? FileManager.default.removeItem(at: AppPaths.support.appendingPathComponent("search-places.json"))
     }
 
@@ -226,6 +216,9 @@ final class SearchService: @unchecked Sendable {
     /// Which `indexInForeground` call owns `foreground`, so an older pass ending can't clear a newer one.
     private var foregroundToken = UUID()
     private var rerun = false
+    /// Pauses background Vision indexing & thumbnail fetches while the user is actively viewing photos or videos.
+    private var viewerOpen = false
+    private var resumeAfterViewer = false
 
     private static var isTooHot: Bool {
         let state = ProcessInfo.processInfo.thermalState
@@ -236,11 +229,38 @@ final class SearchService: @unchecked Sendable {
         AppEnvironment.shared.engine.isRunning
     }
 
+    private var isViewerOpen: Bool {
+        lock.withLock { viewerOpen }
+    }
+
+    func setViewerOpen(_ open: Bool) {
+        if open {
+            let hadActive: Bool = lock.withLock {
+                viewerOpen = true
+                let active = foreground != nil || running || rerun
+                if active { resumeAfterViewer = true }
+                return active
+            }
+            if hadActive { stopForeground() }
+        } else {
+            let shouldResume: Bool = lock.withLock {
+                viewerOpen = false
+                let resume = resumeAfterViewer
+                resumeAfterViewer = false
+                return resume
+            }
+            if shouldResume { indexInForeground(delay: 2) }
+        }
+    }
+
     /// While the app is open, as Ente and Immich read photos for search: at low priority, a short pause between photos
-    /// when not charging, and not at all in Low Power Mode, when the device is hot, or while a backup run is actively
-    /// uploading (avoids stacking Neural Engine ML on top of encryption + video transcoding + radio heat).
+    /// when not charging, and not at all in Low Power Mode, when the device is hot, while the viewer is open, or while
+    /// a backup run is actively uploading (avoids competing for CPU and Drive connections).
     func indexInForeground(delay: TimeInterval = 0) {
-        guard !ProcessInfo.processInfo.isLowPowerModeEnabled, !Self.isTooHot, !Self.isBackupBusy else { return }
+        guard !ProcessInfo.processInfo.isLowPowerModeEnabled, !Self.isTooHot, !Self.isBackupBusy, !isViewerOpen else {
+            if isViewerOpen { lock.withLock { resumeAfterViewer = true } }
+            return
+        }
         lock.withLock {
             // A pass is already running (e.g. phone photos before sign-in): run one more pass after it ends so newly
             // restored cloud items are picked up without restarting the app.
@@ -255,10 +275,10 @@ final class SearchService: @unchecked Sendable {
                         return
                     }
                 }
-                await index(isCancelled: { ProcessInfo.processInfo.isLowPowerModeEnabled || Self.isTooHot || Self.isBackupBusy })
+                await index(isCancelled: { ProcessInfo.processInfo.isLowPowerModeEnabled || Self.isTooHot || Self.isBackupBusy || self.isViewerOpen })
                 let again: Bool = lock.withLock {
                     if foregroundToken == token { foreground = nil }
-                    guard foreground == nil, rerun else { return false }
+                    guard foreground == nil, rerun, !viewerOpen else { return false }
                     rerun = false
                     return true
                 }
@@ -283,6 +303,7 @@ final class SearchService: @unchecked Sendable {
         let text = VNRecognizeTextRequest()
         text.recognitionLevel = .accurate
         text.usesLanguageCorrection = true
+        text.automaticallyDetectsLanguage = true
         let things = VNClassifyImageRequest()
         var requests: [VNRequest] = [text, things]
         var aesthetics: VNRequest?

@@ -50,10 +50,13 @@ import androidx.compose.ui.unit.dp
 import app.lelvo.android.R
 import app.lelvo.android.settings.AppLinks
 import app.lelvo.android.settings.openLink
+import app.lelvo.android.ui.PlusBadge
 import app.lelvo.android.ui.theme.Lelvo
 import app.lelvo.core.onboarding.OnboardingCopy
 import app.lelvo.core.onboarding.StorageCardCopy
 import app.lelvo.core.onboarding.StorageKind
+import app.lelvo.data.PlusReleaseFlags
+import app.lelvo.data.PlusStore
 
 /**
  * Shown at the top of the Photos timeline when no storage provider is connected yet.
@@ -124,16 +127,21 @@ fun TurnOnBackupCard(
 fun StorageChooserSheet(
     copy: OnboardingCopy,
     driveAvailable: Boolean = false,
+    isPlus: Boolean = false,
     onSelect: (StorageKind) -> Unit,
     onDismiss: () -> Unit,
+    onSelectS3: (() -> Unit)? = null,
+    onSelectOther: (() -> Unit)? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var infoKind by remember { mutableStateOf<StorageKind?>(null) }
-    val visibleCards = copy.storageCards.filter {
-        it.kind == StorageKind.Telegram || (it.kind == StorageKind.OwnCloud && driveAvailable)
-    }
+    // Show Google Drive first (when available), then Telegram.
+    val visibleCards = copy.storageCards
+        .filter { it.kind == StorageKind.Telegram || (it.kind == StorageKind.OwnCloud && driveAvailable) }
+        .sortedBy { if (it.kind == StorageKind.OwnCloud) 0 else 1 }
     var selectedKind by remember(visibleCards) { mutableStateOf(visibleCards.firstOrNull()?.kind) }
     val activeCard = visibleCards.firstOrNull { it.kind == selectedKind } ?: visibleCards.firstOrNull()
+    val otherHandler = onSelectOther ?: onSelectS3
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -174,6 +182,51 @@ fun StorageChooserSheet(
                     onClick = { selectedKind = card.kind },
                     onInfo = { infoKind = card.kind },
                 )
+            }
+            if (PlusStore.OFFERED && (PlusReleaseFlags.S3_STORAGE || PlusReleaseFlags.WEBDAV_STORAGE) && otherHandler != null) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable { otherHandler() },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Lelvo.colors.accentSoft),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                painterResource(R.drawable.ic_dns),
+                                contentDescription = null,
+                                tint = Lelvo.colors.accent,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text("Other cloud or server", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                if (!isPlus) PlusBadge()
+                            }
+                            Text(
+                                "Cloudflare R2, Backblaze B2, S3, Nextcloud, or NAS",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
             }
             val hasDrive = visibleCards.any { it.kind == StorageKind.OwnCloud }
             if (activeCard != null) {
@@ -400,5 +453,7 @@ internal fun StorageOptionRow(
 internal fun storageIcon(kind: StorageKind): Int = when (kind) {
     StorageKind.Telegram -> R.drawable.ic_send
     StorageKind.OwnCloud -> R.drawable.ic_cloud
+    StorageKind.S3 -> R.drawable.ic_cloud
+    StorageKind.WebDAV -> R.drawable.ic_cloud_done
     StorageKind.LelvoCloud -> R.drawable.ic_cloud_done
 }

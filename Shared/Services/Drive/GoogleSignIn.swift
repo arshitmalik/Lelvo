@@ -15,8 +15,8 @@ final class GoogleSignIn: NSObject, ASWebAuthenticationPresentationContextProvid
     static let shared = GoogleSignIn()
 
     private var session: ASWebAuthenticationSession?
-    /// One transport for every Drive and token call of the app.
-    nonisolated static let transport = URLSessionDriveTransport()
+    /// One transport for every Drive and token call of the app (uses `nsurlsessiond` for uploads on iOS).
+    nonisolated static let transport: DriveTransport = BackgroundDriveTransport()
 
     /// This platform's OAuth client from Info.plist (`GOOGLE_IOS_CLIENT_ID` / `GOOGLE_MAC_CLIENT_ID`); nil when this
     /// build has none, and then Drive isn't offered.
@@ -36,23 +36,25 @@ final class GoogleSignIn: NSObject, ASWebAuthenticationPresentationContextProvid
     func signIn() async throws -> GoogleTokenSource {
         guard let oauth = Self.oauth else { throw GoogleOAuth.SignInError.failed }
         let attempt = oauth.start()
-        let callback: URL = try await withCheckedThrowingContinuation { cont in
-            var resumed = false
-            let finish: (Result<URL, Error>) -> Void = { result in
-                guard !resumed else { return }
-                resumed = true
-                cont.resume(with: result)
+        let callback: URL = try await BiometricGate.withSystemSheet {
+            try await withCheckedThrowingContinuation { cont in
+                var resumed = false
+                let finish: (Result<URL, Error>) -> Void = { result in
+                    guard !resumed else { return }
+                    resumed = true
+                    cont.resume(with: result)
+                }
+                let s = ASWebAuthenticationSession(url: attempt.url, callbackURLScheme: oauth.callbackScheme) { url, error in
+                    if let url { finish(.success(url)); return }
+                    let cancelled = (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin
+                    finish(.failure(cancelled ? GoogleOAuth.SignInError.cancelled : GoogleOAuth.SignInError.failed))
+                }
+                s.presentationContextProvider = self
+                // Shares Google's sign-in with Safari, so a signed-in user only picks an account.
+                s.prefersEphemeralWebBrowserSession = false
+                session = s
+                if !s.start() { finish(.failure(GoogleOAuth.SignInError.failed)) }
             }
-            let s = ASWebAuthenticationSession(url: attempt.url, callbackURLScheme: oauth.callbackScheme) { url, error in
-                if let url { finish(.success(url)); return }
-                let cancelled = (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin
-                finish(.failure(cancelled ? GoogleOAuth.SignInError.cancelled : GoogleOAuth.SignInError.failed))
-            }
-            s.presentationContextProvider = self
-            // Shares Google's sign-in with Safari, so a signed-in user only picks an account.
-            s.prefersEphemeralWebBrowserSession = false
-            session = s
-            if !s.start() { finish(.failure(GoogleOAuth.SignInError.failed)) }
         }
         session = nil
         let code = try oauth.code(from: callback, for: attempt)

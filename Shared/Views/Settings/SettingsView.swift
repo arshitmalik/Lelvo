@@ -4,7 +4,9 @@ import LelvoCore
 
 struct SettingsView: View {
     @EnvironmentObject private var app: AppModel
-    @ObservedObject private var pro = ProStore.shared
+    @ObservedObject private var plus = PlusStore.shared
+    @ObservedObject private var locked = LockedFolderStore.shared
+    @ObservedObject private var multiCopy = MultiCopyService.shared
     @AppStorage(Prefs.Key.wifiOnly) private var wifiOnly = true
     @AppStorage(Prefs.Key.photosOnMobile) private var photosOnMobile = true
     @AppStorage(Prefs.Key.chargingOnly) private var chargingOnly = false
@@ -21,6 +23,9 @@ struct SettingsView: View {
     @State private var confirmSwitch = false
     @State private var deleting = false
     @State private var showHowBackupWorks = false
+    @State private var showAddSecondCopy = false
+    @State private var showSecondCopyPaywall = false
+    @State private var backedUpCount = 0
 
     private var env: AppEnvironment { AppEnvironment.shared }
     @Environment(\.dismiss) private var dismiss
@@ -36,14 +41,14 @@ struct SettingsView: View {
                         Button(OnboardingCopy.current.backupCardButton) {
                             dismiss()
                             // After the sheet has gone: one sheet at a time.
-                            Task { try? await Task.sleep(for: .milliseconds(450)); app.showStorageChooser = true }
+                            Task { try? await Task.sleep(for: .milliseconds(450)); app.openStorageChooser() }
                         }
                     } header: { Text("Backup") } footer: { Text(OnboardingCopy.current.noStorageBackupBody) }
                 } else {
                     Section {
                         NavigationLink { LibrarySettingsView() } label: {
                             AccountCard(name: accountName, storage: StorageWords.current.name, library: libraryName,
-                                        isDrive: StorageWords.current.kind == .drive)
+                                        storageKind: StorageWords.current.kind ?? .telegram)
                         }
                         .onAppear { Task { libraryName = await env.library.title() } }
                         // Only when Telegram would delete the account sooner than the maximum: a fix, not a status.
@@ -65,11 +70,20 @@ struct SettingsView: View {
                     }
                 }
 
-                if ProStore.offered {
+                if PlusStore.offered {
                     Section {
-                        NavigationLink { ProPaywallView() } label: {
-                            ToolLabel("Lelvo Pro", pro.isPro ? "Active" : "More tools for your library", symbol: "star",
-                                      tint: DS.ColorToken.brand)
+                        NavigationLink { PlusPaywallView(isModal: false) } label: {
+                            let detail: String = if plus.hasBillingIssue {
+                                "Update payment method"
+                            } else if let plan = plus.activePlanLabel {
+                                "\(plan) · Active"
+                            } else if plus.isPlus {
+                                "Active"
+                            } else {
+                                "Extra tools for your library"
+                            }
+                            ToolLabel("Lelvo Plus", detail, symbol: "sparkles",
+                                      tint: plus.hasBillingIssue ? DS.ColorToken.attention : DS.ColorToken.brand)
                         }
                     }
                 }
@@ -89,6 +103,34 @@ struct SettingsView: View {
                         NavigationLink { BackupOptionsView() } label: {
                             ToolLabel("Backup options", backupSummary, symbol: "slider.horizontal.3", tint: .gray)
                         }
+                        if PlusStore.offered && PlusReleaseFlags.multiCopy && (multiCopy.secondaryDestination != nil || multiCopy.canAddSecondCopy) {
+                            if let secondary = multiCopy.secondaryDestination {
+                                NavigationLink { SecondCopyView(backedUpCount: backedUpCount) } label: {
+                                    LabeledContent {
+                                        Text(secondary.displayName)
+                                            .foregroundStyle(.secondary)
+                                    } label: {
+                                        ToolLabel("Second copy", symbol: "checkmark.shield", tint: DS.ColorToken.brand)
+                                    }
+                                }
+                            } else {
+                                Button {
+                                    Haptics.selection()
+                                    if plus.isPlus {
+                                        showAddSecondCopy = true
+                                    } else {
+                                        showSecondCopyPaywall = true
+                                    }
+                                } label: {
+                                    LabeledContent {
+                                        Text("Off").foregroundStyle(.secondary)
+                                    } label: {
+                                        ToolLabel("Second copy", symbol: "checkmark.shield", tint: DS.ColorToken.brand)
+                                    }
+                                }
+                                .foregroundStyle(.primary)
+                            }
+                        }
                     } header: { Text("Backup") } footer: {
                         Text(autoBackup
                              ? "Lelvo backs up when you open it, in short background moments and overnight."
@@ -102,7 +144,7 @@ struct SettingsView: View {
                                     Text(env.library.needsHeaderUpgrade ? "Add key" : "End-to-end")
                                         .foregroundStyle(env.library.needsHeaderUpgrade ? DS.ColorToken.attention : .secondary)
                                 } label: {
-                                    ToolLabel("Encryption", symbol: "lock", tint: DS.ColorToken.verified)
+                                    ToolLabel("Encryption", "Passphrase & recovery", symbol: "lock", tint: DS.ColorToken.verified)
                                 }
                             }
                         } else {
@@ -110,9 +152,9 @@ struct SettingsView: View {
                                 ToolLabel("Encryption", symbol: "lock.open", tint: .gray)
                             }
                         }
-                        if ProStore.offered && pro.isPro {
+                        if PlusStore.offered && PlusReleaseFlags.lockedFolder {
                             NavigationLink { LockedFolderSettingsView() } label: {
-                                ToolLabel("Locked Folder", symbol: "lock.rectangle.stack", tint: DS.ColorToken.brand)
+                                ToolLabel("App Lock & Locked Folder", symbol: "lock.rectangle.stack", tint: DS.ColorToken.brand)
                             }
                         }
                     }
@@ -120,29 +162,54 @@ struct SettingsView: View {
 
                 Section("Photos & Data") {
                     NavigationLink { MemoriesSettingsView() } label: {
-                        ToolLabel("Memories", symbol: "photo.on.rectangle.angled", tint: DS.ColorToken.attention)
+                        ToolLabel("Memories", symbol: "photo.on.rectangle.angled", tint: .secondary)
                     }
                     NavigationLink { StorageSettingsView() } label: {
                         LabeledContent {
                             Text(usage.map { Format.bytes($0.thumbnails + $0.originals + $0.telegram) } ?? "…")
                                 .monospacedDigit()
                         } label: {
-                            ToolLabel("Storage on this \(Device.name)", symbol: "internaldrive", tint: .gray)
+                            ToolLabel("Storage", symbol: "internaldrive", tint: .secondary)
                         }
                     }
                     if app.onboardingComplete {
+                        if PlusStore.offered && PlusReleaseFlags.encryptedSharing {
+                            let caps = StorageCapabilities.forKind(AppEnvironment.shared.library.location?.kind ?? .telegram)
+                            if caps.supportsPublicShareLinks || GoogleSignIn.isSignedIn || !ShareLinkService.shared.activeLinks.isEmpty {
+                                NavigationLink { ShareLinksView() } label: {
+                                    ToolLabel("Share links", symbol: "link", tint: .secondary)
+                                }
+                            }
+                            #if DEBUG
+                            if caps.supportsCollaborativeAlbums || GoogleSignIn.isSignedIn {
+                                NavigationLink { SharedAlbumsView() } label: {
+                                    ToolLabel("Shared albums", symbol: "person.2.wave.2", tint: .secondary)
+                                }
+                            }
+                            #endif
+                        }
+                        if PlusStore.offered && PlusReleaseFlags.people {
+                            NavigationLink { PeopleView() } label: {
+                                ToolLabel("People & Pets", symbol: "person.2", tint: .secondary)
+                            }
+                        }
+                        if PlusStore.offered && PlusReleaseFlags.offlineTravelAndInsights {
+                            NavigationLink { LibraryInsightsView() } label: {
+                                ToolLabel("Library Insights", symbol: "chart.bar.xaxis", tint: .secondary)
+                            }
+                        }
                         NavigationLink { ExportLibraryView() } label: {
-                            ToolLabel("Download a copy", symbol: "square.and.arrow.down", tint: .teal)
+                            ToolLabel("Download a copy", symbol: "square.and.arrow.down", tint: .secondary)
                         }
                     }
                 }
 
                 Section {
                     NavigationLink { HelpSupportView(showHowBackupWorks: $showHowBackupWorks) } label: {
-                        ToolLabel("Help & support", symbol: "questionmark.circle", tint: .teal)
+                        ToolLabel("Help & support", symbol: "questionmark.circle", tint: .secondary)
                     }
                     NavigationLink { AboutView() } label: {
-                        ToolLabel("About", symbol: "info.circle", tint: .gray)
+                        ToolLabel("About", symbol: "info.circle", tint: .secondary)
                     }
                 }
                 .foregroundStyle(.primary)
@@ -152,12 +219,12 @@ struct SettingsView: View {
                         // Only when there's another kind to move to in this build (D-009: no rows that lead nowhere).
                         if OnboardingCopy.current.kinds.count > 1 {
                             Button { confirmSwitch = true } label: {
-                                ToolLabel("Change storage", symbol: "arrow.left.arrow.right", tint: .gray)
+                                ToolLabel("Change storage", symbol: "arrow.left.arrow.right", tint: .secondary)
                             }
                             .foregroundStyle(.primary)
                         }
                         Button { confirmReset = true } label: {
-                            ToolLabel("Sign out", symbol: "rectangle.portrait.and.arrow.right", tint: .gray)
+                            ToolLabel("Sign out", symbol: "rectangle.portrait.and.arrow.right", tint: .secondary)
                         }
                         .foregroundStyle(.primary)
                         Button(role: .destructive) { deleting = true } label: {
@@ -186,8 +253,17 @@ struct SettingsView: View {
             .disabled(busy)
             .overlay { if busy { ProgressView().padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12)) } }
             .onAppear { refreshUsage() }
+            .sheet(isPresented: $showAddSecondCopy) {
+                AddSecondCopySheet()
+            }
+            .sheet(isPresented: $showSecondCopyPaywall) {
+                PlusPaywallView(context: .multiCopy)
+            }
             .task {
                 refreshUsage()
+                backedUpCount = await Task.detached(priority: .utility) {
+                    (try? AppEnvironment.shared.store.counts()[.backedUp]) ?? 0
+                }.value
                 if DemoMode.isActive {
                     accountName = "Demo account"
                     libraryName = "Demo library"
@@ -212,7 +288,7 @@ struct SettingsView: View {
             }
             .alert("Sign out of Lelvo?", isPresented: $confirmReset) {
                 Button("Cancel", role: .cancel) {}
-                Button("Sign Out", role: .destructive) { app.reset() }
+                Button("Sign Out", role: .destructive) { leave(chooseStorage: false) }
             } message: {
                 Text("This \(Device.name) is signed out of \(StorageWords.current.name) and Lelvo's local data is removed. Your backup in \(StorageWords.current.name) isn't touched; sign in again to get it back.")
             }
@@ -232,17 +308,10 @@ struct SettingsView: View {
         }
     }
 
-    /// Closes Settings, signs this device out and, when asked, opens the storage chooser once the reset is done.
+    /// Closes Settings smoothly, wipes local caches/session, and optionally opens the storage chooser afterward.
     private func leave(chooseStorage: Bool) {
         dismiss()
-        app.reset()
-        guard chooseStorage else { return }
-        Task {
-            await app.waitForReset()
-            // After Settings has gone: one sheet at a time.
-            try? await Task.sleep(for: .milliseconds(450))
-            app.showStorageChooser = true
-        }
+        app.reset(afterSheetDismissal: true, openStorageChooser: chooseStorage)
     }
 
     private var backupSummary: String {
@@ -506,36 +575,21 @@ struct HelpSupportView: View {
                 }
                 .foregroundStyle(.primary)
                 Link(destination: AppLinks.faq) {
-                    ToolLabel("Questions and answers", symbol: "questionmark.circle", tint: .teal)
+                    HStack {
+                        ToolLabel("Questions and answers", symbol: "questionmark.circle", tint: .teal)
+                        Spacer()
+                        Image(systemName: "arrow.up.right")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
                 }
                 .foregroundStyle(.primary)
             }
 
             Section("Community") {
-                Link(destination: AppLinks.whatsappCommunity) {
-                    HStack(spacing: 14) {
-                        WhatsAppGlyph()
-                            .fill(Color.primary.opacity(0.72), style: FillStyle(eoFill: true))
-                            .frame(width: 19, height: 19)
-                            .frame(width: 24, height: 24)
-                        Text("WhatsApp community")
-                    }
-                    .padding(.vertical, 2)
-                    .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] + 38 }
-                }
-                .foregroundStyle(.primary)
-                Link(destination: AppLinks.community) {
-                    HStack(spacing: 14) {
-                        TelegramGlyph()
-                            .fill(Color.primary.opacity(0.72), style: FillStyle(eoFill: true))
-                            .frame(width: 19, height: 19)
-                            .frame(width: 24, height: 24)
-                        Text("Telegram community")
-                    }
-                    .padding(.vertical, 2)
-                    .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] + 38 }
-                }
-                .foregroundStyle(.primary)
+                communityLink(AppLinks.discord, title: "Discord community") { DiscordGlyph() }
+                communityLink(AppLinks.whatsappCommunity, title: "WhatsApp community") { WhatsAppGlyph() }
+                communityLink(AppLinks.community, title: "Telegram community") { TelegramGlyph() }
             }
 
             Section("Contact") {
@@ -545,6 +599,25 @@ struct HelpSupportView: View {
             }
         }
         .navigationTitle("Help & support")
+    }
+
+    private func communityLink<S: Shape>(_ url: URL, title: String, @ViewBuilder glyph: () -> S) -> some View {
+        Link(destination: url) {
+            HStack(spacing: 14) {
+                glyph()
+                    .fill(Color.primary.opacity(0.72), style: FillStyle(eoFill: true))
+                    .frame(width: 19, height: 19)
+                    .frame(width: 24, height: 24)
+                Text(title)
+                Spacer()
+                Image(systemName: "arrow.up.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.vertical, 2)
+            .alignmentGuide(.listRowSeparatorLeading) { d in d[.leading] + 38 }
+        }
+        .foregroundStyle(.primary)
     }
 }
 
@@ -599,6 +672,18 @@ struct AboutView: View {
                         .foregroundStyle(.secondary)
                 } header: { Text("Google Drive") }
             }
+            if OnboardingCopy.current.kinds.contains(.dropbox) {
+                Section {
+                    Text("Lelvo uses the Dropbox API with access only to its own Apps/Lelvo folder. It isn't made, endorsed or supported by Dropbox.")
+                        .foregroundStyle(.secondary)
+                } header: { Text("Dropbox") }
+            }
+            if OnboardingCopy.current.kinds.contains(.onedrive) {
+                Section {
+                    Text("Lelvo uses the Microsoft Graph API with access only to its own Apps/Lelvo folder. It isn't made, endorsed or supported by Microsoft.")
+                        .foregroundStyle(.secondary)
+                } header: { Text("OneDrive") }
+            }
         }
         .navigationTitle("About")
     }
@@ -642,96 +727,181 @@ struct AcknowledgementsView: View {
     }
 }
 
-/// Every library in this Telegram account: rename any, switch to another, or create a new one.
+/// Every library in this cloud account: rename any, switch to another, or create a new one.
 /// The same choice as during sign-in, without signing out.
 struct LibrarySettingsView: View {
+    @ObservedObject private var plus = PlusStore.shared
     @State private var channels: [LibraryService.ChannelChoice] = []
     @State private var loading = false
+    @State private var loadError: String?
     @State private var busy: String?
     @State private var alert: GalleryAlert?
     @State private var renaming: LibraryService.ChannelChoice?
     @State private var renameText = ""
     @State private var switching: LibraryService.ChannelChoice?
     @State private var switchPassphrase = ""
+    @State private var switchBusy = false
+    @State private var switchError: String?
+    @State private var showingSwitchQR = false
     @State private var creating = false
+    @State private var createBusy = false
+    @State private var createError: String?
+    @State private var showPlusPaywall = false
     @State private var newName = ""
     @State private var newPassphrase = ""
     @State private var newConfirm = ""
     @State private var newAcknowledged = false
+    @State private var newSaveToCloud = KeychainStore.isCloudBackupAvailable
     @State private var newRecoveryKey: RecoveryKey?
+    @State private var newRecoverySavedToCloud = false
     @State private var duplicateCount = 0
     @State private var confirmCleanDuplicates = false
     private var env: AppEnvironment { AppEnvironment.shared }
 
-    private var libraries: [LibraryService.ChannelChoice] {
-        channels.filter(\.isLibrary).sorted { a, b in (isCurrent(a) ? 0 : 1, a.title) < (isCurrent(b) ? 0 : 1, b.title) }
+    private var s3BucketLabel: String? {
+        guard case .s3(let bucket, let prefix)? = env.library.location else { return nil }
+        return prefix.isEmpty ? bucket : "\(bucket)/\(prefix)"
     }
 
-    /// The open library: a Drive library by its tag (its folder may have moved), a channel by its id.
+    private var isS3: Bool { s3BucketLabel != nil }
+
+    private var libraries: [LibraryService.ChannelChoice] {
+        channels.filter(\.isLibrary).sorted { a, b in
+            (isCurrent(a) ? 0 : 1, a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending ? 0 : 1, a.title)
+                < (isCurrent(b) ? 0 : 1, b.title.localizedCaseInsensitiveCompare(a.title) == .orderedAscending ? 0 : 1, b.title)
+        }
+    }
+
+    /// The open library: a cloud library by its id (its folder may have moved), a channel by its id.
     private func isCurrent(_ c: LibraryService.ChannelChoice) -> Bool {
         if let drive = c.drive {
             if case .drive(_, let id)? = env.library.location { return id == drive.libraryId }
             return false
         }
+        if let cloud = c.cloud {
+            return env.library.location?.key == cloud.location.key
+        }
         return c.id == env.library.chatId
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("Your photos live in one library at a time. Tap another to switch; nothing is deleted from either.")
-                    .font(.subheadline).foregroundStyle(.secondary)
-                if loading && libraries.isEmpty {
-                    HStack(spacing: 10) { ProgressView(); Text("Looking for your libraries…").foregroundStyle(.secondary) }
-                        .padding(.vertical, 20)
-                }
-                ForEach(libraries) { c in
-                    let current = isCurrent(c)
-                    LibraryCard(title: c.title, encrypted: c.encrypted, selected: current, badge: current ? "CURRENT" : nil,
-                                onRename: { renameText = c.title; renaming = c })
-                        .onTapGesture {
-                            guard !current else { return }
-                            Haptics.selection()
-                            switchPassphrase = ""
-                            switching = c
+        Form {
+            Section {
+                if let bucketLabel = s3BucketLabel {
+                    LibraryCard(title: bucketLabel, encrypted: true, selected: true, badge: "CURRENT", embeddedInForm: true)
+                } else {
+                    if loading && libraries.isEmpty {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("Looking for your libraries…").foregroundStyle(.secondary)
                         }
-                        .contextMenu {
-                            Button { renameText = c.title; renaming = c } label: { Label("Rename", systemImage: "pencil") }
-                            if !current {
-                                Button { switchPassphrase = ""; switching = c } label: { Label("Switch to this library", systemImage: "arrow.left.arrow.right") }
+                    } else if let loadError, libraries.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label("Couldn't load your libraries", systemImage: "wifi.exclamationmark")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(DS.ColorToken.attention)
+                            Text(loadError)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Button("Try again") { Task { await load() } }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    ForEach(libraries) { c in
+                        let current = isCurrent(c)
+                        LibraryCard(title: c.title, encrypted: c.encrypted, selected: current, badge: current ? "CURRENT" : nil,
+                                    shortId: libraries.count > 1 ? c.shortId : nil,
+                                    createdAt: c.createdAt,
+                                    modifiedAt: c.modifiedAt,
+                                    hasSavedKey: c.hasCloudRecoveryKey,
+                                    embeddedInForm: true,
+                                    onRename: { renameText = c.title; renaming = c })
+                            .onTapGesture {
+                                guard !current else { return }
+                                Haptics.selection()
+                                switchPassphrase = ""
+                                switchError = nil
+                                switching = c
                             }
+                            .contextMenu {
+                                Button { renameText = c.title; renaming = c } label: { Label("Rename", systemImage: "pencil") }
+                                if !current {
+                                    Button {
+                                        switchPassphrase = ""
+                                        switchError = nil
+                                        switching = c
+                                    } label: { Label("Switch to this library", systemImage: "arrow.left.arrow.right") }
+                                }
+                            }
+                    }
+                    if loading && !libraries.isEmpty {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Checking for other libraries…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
+                    }
                 }
+            } footer: {
+                Text("Your photos live in one library at a time. Tap another to switch; nothing is deleted from either.")
+            }
+
+            Section("Manage") {
                 Button { rescan() } label: {
-                    Label("Re-scan the current library from \(StorageWords.current.name)", systemImage: "arrow.triangle.2.circlepath")
-                        .font(.subheadline)
+                    ToolLabel("Re-scan from \(StorageWords.current.name)", symbol: "arrow.triangle.2.circlepath", tint: DS.ColorToken.brand)
                 }
-                .padding(.top, 4)
+                .foregroundStyle(.primary)
                 if env.usesTelegram && duplicateCount > 0 {
                     Button { confirmCleanDuplicates = true } label: {
-                        Label("Remove \(duplicateCount) duplicate \(duplicateCount == 1 ? "upload" : "uploads") from \(StorageWords.current.name)",
-                              systemImage: "sparkles")
-                            .font(.subheadline)
+                        ToolLabel("Remove \(duplicateCount) duplicate \(duplicateCount == 1 ? "upload" : "uploads")",
+                                  symbol: "sparkles", tint: DS.ColorToken.attention)
                     }
+                    .foregroundStyle(.primary)
                 }
                 if env.library.isEncrypted {
                     NavigationLink { EncryptionSettingsView() } label: {
-                        Label(env.library.needsHeaderUpgrade ? "Add a recovery key" : "Passphrase and recovery key", systemImage: "key.horizontal")
-                            .font(.subheadline)
+                        ToolLabel(env.library.needsHeaderUpgrade ? "Add recovery key" : "Passphrase & recovery",
+                                  symbol: "key.horizontal", tint: DS.ColorToken.brand)
                     }
                 }
-                Button {
-                    newName = LibraryNames.unused(LibraryService.titleDefault, taken: channels.map(\.title)); newPassphrase = ""; newConfirm = ""; newAcknowledged = false
-                    creating = true
-                } label: {
-                    Label("New library", systemImage: "plus").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 14)
-                }
-                .buttonStyle(.bordered)
-                .buttonBorderShape(.roundedRectangle(radius: 16))
-                .padding(.top, 6)
             }
-            .padding(16)
+
+            if !isS3 {
+                let existingCount = max(libraries.count, env.library.location != nil ? 1 : 0)
+                let needsPlusToCreate = PlusStore.offered && PlusReleaseFlags.multipleLibraries && !MultiCopyPlan.canCreateAdditionalLibrary(existingLibraryCount: existingCount, isPlus: plus.isPlus)
+                Section {
+                    Button {
+                        if needsPlusToCreate {
+                            showPlusPaywall = true
+                        } else {
+                            newName = LibraryNames.unused(LibraryService.titleDefault, taken: channels.map(\.title))
+                            newPassphrase = ""
+                            newConfirm = ""
+                            newAcknowledged = false
+                            createError = nil
+                            creating = true
+                        }
+                    } label: {
+                        HStack {
+                            ToolLabel("New library", symbol: "plus", tint: DS.ColorToken.brand)
+                            Spacer()
+                            if needsPlusToCreate { PlusBadge() }
+                        }
+                    }
+                    .foregroundStyle(.primary)
+                } footer: {
+                    if needsPlusToCreate {
+                        Text("Your existing \(libraries.count > 1 ? "libraries stay" : "library stays") accessible anytime. Lelvo Plus lets you create additional libraries.")
+                    }
+                }
+            }
         }
+        #if os(macOS)
+        .formStyle(.grouped)
+        #endif
         .navigationTitle("Libraries")
         .refreshable { await load() }
         .disabled(busy != nil)
@@ -742,8 +912,15 @@ struct LibrarySettingsView: View {
         }
         .task { await load() }
         .sheet(item: Binding(get: { newRecoveryKey.map { IdentifiedKey(key: $0) } }, set: { newRecoveryKey = $0?.key })) { k in
-            NavigationStack { RecoveryKeyView(key: k.key) { newRecoveryKey = nil }.navigationTitle("Recovery key").inlineNavigationTitle() }
-                .interactiveDismissDisabled()
+            NavigationStack {
+                RecoveryKeyView(key: k.key, initiallySavedToCloud: newRecoverySavedToCloud, doneTitle: "Continue") {
+                    newRecoveryKey = nil
+                    newRecoverySavedToCloud = false
+                }
+                .navigationTitle("Recovery key").inlineNavigationTitle()
+            }
+            .interactiveDismissDisabled()
+            .macSheetSize(width: 480, height: 560)
         }
         .alert(item: $alert) { a in Alert(title: Text(a.title), message: Text(a.message)) }
         .alert("Rename library", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
@@ -759,34 +936,83 @@ struct LibrarySettingsView: View {
         } message: {
             Text("Removes extra copies of files that are already backed up in your Telegram library. Your photos and videos stay safe.")
         }
-        .sheet(item: $switching) { c in switchSheet(c) }
+        .sheet(item: $switching, onDismiss: {
+            switchPassphrase = ""
+            switchError = nil
+        }) { c in switchSheet(c) }
         .sheet(isPresented: $creating, onDismiss: {
             newPassphrase = ""
             newConfirm = ""
             newAcknowledged = false
+            createError = nil
         }) { createSheet }
+        .sheet(isPresented: $showPlusPaywall) { PlusPaywallView(context: .multipleLibraries) }
     }
 
     private func switchSheet(_ c: LibraryService.ChannelChoice) -> some View {
-        NavigationStack {
+        let useCloudButton = c.encrypted && c.hasCloudRecoveryKey && switchPassphrase.isEmpty
+        return NavigationStack {
             VStack(alignment: .leading, spacing: 16) {
-                LibraryCard(title: c.title, encrypted: c.encrypted, selected: true)
+                LibraryCard(title: c.title, encrypted: c.encrypted, selected: true,
+                            shortId: libraries.count > 1 ? c.shortId : nil,
+                            createdAt: c.createdAt,
+                            modifiedAt: c.modifiedAt,
+                            hasSavedKey: c.hasCloudRecoveryKey)
                 Text("Lelvo loads this library from \(StorageWords.current.name) and links your \(Device.name) photos to it. Backups then go here.")
                     .font(.subheadline).foregroundStyle(.secondary)
                 if c.encrypted {
-                    OnboardingField(placeholder: "Passphrase", text: $switchPassphrase, secure: true, content: .password, autofocus: true)
+                    OnboardingField(placeholder: c.hasCloudRecoveryKey ? "Or enter passphrase" : "Passphrase or recovery key", text: $switchPassphrase, secure: true, content: .password, autofocus: !c.hasCloudRecoveryKey)
+                        .disabled(switchBusy)
+                        .onChange(of: switchPassphrase) { _, _ in switchError = nil }
+                    Button {
+                        showingSwitchQR = true
+                    } label: {
+                        Label("Scan recovery QR", systemImage: "qrcode.viewfinder")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .disabled(switchBusy)
+                }
+                if let switchError {
+                    Text(switchError)
+                        .font(.footnote)
+                        .foregroundStyle(DS.ColorToken.destructive)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
-                PrimaryCapsuleButton(title: "Switch to “\(c.title)”", enabled: !c.encrypted || !switchPassphrase.isEmpty) {
-                    switchTo(c, passphrase: c.encrypted ? switchPassphrase : nil)
+                PrimaryCapsuleButton(
+                    title: useCloudButton ? "Switch with \(BiometricGate.biometryTitle)" : "Switch to “\(c.title)”",
+                    enabled: !switchBusy && (!c.encrypted || useCloudButton || !switchPassphrase.isEmpty),
+                    busy: switchBusy,
+                    busyTitle: "Switching…"
+                ) {
+                    if useCloudButton {
+                        switchWithCloudKeychain(c)
+                    } else {
+                        switchTo(c, passphrase: c.encrypted ? switchPassphrase : nil)
+                    }
                 }
             }
             .padding(20)
             .navigationTitle("Switch library")
             .inlineNavigationTitle()
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { switching = nil } } }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { switching = nil }
+                        .disabled(switchBusy)
+                }
+            }
+            .sheet(isPresented: $showingSwitchQR) {
+                ScanRecoveryQRSheet(expectedShortId: c.shortId) { payload in
+                    switchTo(c, passphrase: payload.unlockSecret, scannedKey: payload.recoveryKey)
+                }
+            }
         }
+        .interactiveDismissDisabled(switchBusy)
+        #if os(iOS)
         .presentationDetents([.medium, .large])
+        #else
+        .macSheetSize(width: 460, height: 400)
+        #endif
     }
 
     private var createSheet: some View {
@@ -798,26 +1024,85 @@ struct LibrarySettingsView: View {
                         .font(.subheadline).foregroundStyle(.secondary)
                     // No keyboard until a field is tapped: it would cover the warning about the passphrase before it's read.
                     OnboardingField(placeholder: "Library name", text: $newName)
-                    PassphraseSetup(account: newName, passphrase: $newPassphrase, confirm: $newConfirm, acknowledged: $newAcknowledged)
-                    // Inside the scroll content instead of a bottom inset so it never covers the passphrase fields while the keyboard is up (I6).
-                    PrimaryCapsuleButton(title: "Create and switch",
-                                         enabled: problem == nil && !newName.trimmingCharacters(in: .whitespaces).isEmpty) { create() }
-                        .padding(.top, 8)
+                        .disabled(createBusy)
+                    PassphraseSetup(account: "\(newName) (\(StorageWords.current.name))", passphrase: $newPassphrase, confirm: $newConfirm, acknowledged: $newAcknowledged, saveToCloud: $newSaveToCloud)
+                        .disabled(createBusy)
+                    if let createError {
+                        Text(createError)
+                            .font(.footnote)
+                            .foregroundStyle(DS.ColorToken.destructive)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 .padding(20)
             }
             .scrollDismissesKeyboard(.interactively)
+            .safeAreaInset(edge: .bottom) {
+                PrimaryCapsuleButton(
+                    title: "Create and switch",
+                    enabled: !createBusy && problem == nil && !newName.trimmingCharacters(in: .whitespaces).isEmpty,
+                    busy: createBusy,
+                    busyTitle: "Creating library…"
+                ) { create() }
+                    .padding(.horizontal, 20).padding(.vertical, 12)
+                    .background {
+                        Color.screenBackground
+                            .overlay(alignment: .top) {
+                                LinearGradient(colors: [.clear, .screenBackground], startPoint: .top, endPoint: .bottom)
+                                    .frame(height: 24).offset(y: -24)
+                            }
+                            .ignoresSafeArea(edges: .bottom)
+                    }
+            }
             .navigationTitle("New library")
             .inlineNavigationTitle()
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { creating = false } } }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { creating = false }
+                        .disabled(createBusy)
+                }
+            }
         }
+        .interactiveDismissDisabled(createBusy)
+        .macSheetSize(width: 480, height: 560)
     }
 
     private func load() async {
+        guard !isS3 else {
+            channels = []
+            loadError = nil
+            loading = false
+            return
+        }
+        // Show cached libraries (or at least the open library) immediately while refreshing from the cloud.
+        if channels.isEmpty {
+            channels = env.library.cachedChoices(usesTelegram: env.usesTelegram)
+        }
         loading = true
+        loadError = nil
         duplicateCount = env.usesTelegram ? env.library.duplicateMessageIds.count : 0
-        // The libraries where this one lives: channels in Telegram, or Lelvo's libraries in Google Drive.
-        channels = (try? await (env.usesTelegram ? env.library.candidateChannels() : env.library.driveChoices())) ?? channels
+        do {
+            switch env.library.location?.kind {
+            case .telegram, nil:
+                channels = try await env.library.candidateChannels()
+            case .drive:
+                channels = try await env.library.driveChoices()
+            case .dropbox:
+                channels = try await env.library.cloudChoices(for: .dropbox)
+            case .onedrive:
+                channels = try await env.library.cloudChoices(for: .onedrive)
+            case .s3:
+                channels = try await env.library.cloudChoices(for: .s3)
+            case .webdav:
+                channels = try await env.library.cloudChoices(for: .webdav)
+            case .lelvoCloud:
+                channels = []
+            }
+        } catch {
+            if !(error is CancellationError) {
+                loadError = (error as? LocalizedError)?.errorDescription ?? "Check your connection and try again."
+            }
+        }
         loading = false
     }
 
@@ -872,6 +1157,12 @@ struct LibrarySettingsView: View {
             do {
                 if let drive = c.drive {
                     try await env.library.rename(drive: drive, to: title)
+                } else if let cloud = c.cloud {
+                    if cloud.kind == .dropbox, let p = env.dropboxProvider(folderId: cloud.folderId) {
+                        try await p.rename(to: LibraryNames.plain(title))
+                    } else if cloud.kind == .onedrive, let p = env.onedriveProvider(folderId: cloud.folderId) {
+                        try await p.rename(to: LibraryNames.plain(title))
+                    }
                 } else {
                     try await env.library.rename(chatId: c.id, to: title)
                 }
@@ -881,41 +1172,77 @@ struct LibrarySettingsView: View {
         }
     }
 
-    private func switchTo(_ c: LibraryService.ChannelChoice, passphrase: String?) {
-        switching = nil
+    private func switchTo(_ c: LibraryService.ChannelChoice, passphrase: String?, scannedKey: RecoveryKey? = nil) {
+        guard !switchBusy else { return }
+        switchBusy = true
+        switchError = nil
         Task {
-            busy = "Switching to \(c.title)…"
-            defer { busy = nil }
+            defer { switchBusy = false }
             do {
                 if let drive = c.drive {
                     try await env.switchLibrary(toDrive: drive, passphrase: passphrase)
+                } else if let cloud = c.cloud {
+                    try await env.switchLibrary(toCloud: cloud, passphrase: passphrase)
                 } else {
                     try await env.switchLibrary(to: c.id, passphrase: passphrase)
                 }
+                if let scannedKey, KeychainStore.isCloudBackupAvailable, !env.library.hasCloudRecoveryKey {
+                    _ = env.library.saveCloudRecoveryKey(scannedKey)
+                }
                 Haptics.success()
+                switching = nil
                 await load()
             } catch {
+                // Keep the sheet open with an inline error so a passphrase typo can be fixed without reopening.
                 Haptics.error()
-                alert = GalleryAlert(title: "Couldn't switch", message: error.localizedDescription)
-                await load()
+                switchError = (error as? LocalizedError)?.errorDescription ?? "Couldn't open that library. Try again."
             }
         }
     }
 
+    private func switchWithCloudKeychain(_ c: LibraryService.ChannelChoice) {
+        guard !switchBusy else { return }
+        switchError = nil
+        Task {
+            guard BiometricGate.canEvaluate else {
+                switchError = "Set a device passcode or biometric lock in Settings before using your iCloud Keychain recovery key."
+                return
+            }
+            do {
+                try await BiometricGate.unlock(reason: "Unlock “\(c.title)” with iCloud Keychain")
+            } catch BiometricGate.Failure.cancelled {
+                return
+            } catch {
+                switchError = error.localizedDescription
+                return
+            }
+            guard let key = env.library.cloudRecoveryKey(for: c.location.key) else {
+                switchError = "Couldn't read the recovery key from iCloud Keychain. Enter your passphrase instead."
+                return
+            }
+            switchTo(c, passphrase: key.text)
+        }
+    }
+
     private func create() {
+        guard !createBusy else { return }
         let title = String(newName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(128))
         let passphrase = newPassphrase
-        creating = false
+        let saveToCloud = newSaveToCloud
+        createBusy = true
+        createError = nil
         Task {
-            busy = "Creating “\(title)”…"
-            defer { busy = nil }
+            defer { createBusy = false }
             do {
-                newRecoveryKey = try await env.createLibraryAndSwitch(title: title, passphrase: passphrase)
+                let key = try await env.createLibraryAndSwitch(title: title, passphrase: passphrase)
+                newRecoverySavedToCloud = key.map { saveToCloud && env.library.saveCloudRecoveryKey($0) } ?? false
                 Haptics.success()
+                creating = false
+                newRecoveryKey = key
                 await load()
             } catch {
                 Haptics.error()
-                alert = GalleryAlert(title: "Couldn't create the library", message: error.localizedDescription)
+                createError = (error as? LocalizedError)?.errorDescription ?? "Couldn't create the library. Try again."
             }
         }
     }
@@ -1022,11 +1349,16 @@ struct ExportLibraryView: View {
                 return
             }
             // Reading every backed-up item is slow on a big library: off the main actor, so the screen stays responsive.
-            // Locked Folder items stay out of plaintext exports so Face ID isn't bypassed.
+            // Locked Folder items (both synced and pending local locks) stay out of plaintext exports so biometric lock isn't bypassed.
             let only = onlyIds
+            let pendingLocked = LockedFolderStore.shared.pendingLocalIds
             let items = await Task.detached(priority: .userInitiated) {
                 ((try? AppEnvironment.shared.store.items(status: .backedUp)) ?? [])
-                    .filter { $0.isViewableFromCloud && $0.locked != true && (only?.contains($0.id) ?? true) }
+                    .filter { item in
+                        guard item.isViewableFromCloud, item.locked != true else { return false }
+                        if let localId = item.localIdentifier, pendingLocked.contains(localId) { return false }
+                        return only?.contains(item.id) ?? true
+                    }
             }.value
             total = items.count
             #if os(iOS)
@@ -1038,7 +1370,6 @@ struct ExportLibraryView: View {
             #endif
             let access = folder.startAccessingSecurityScopedResource()
             defer { if access { folder.stopAccessingSecurityScopedResource() } }
-            let fm = FileManager.default
             let calendar = Calendar(identifier: .gregorian)
             for item in items {
                 if Task.isCancelled { stopped = true; break }
@@ -1155,7 +1486,7 @@ struct ExportLibraryView: View {
     }
 
     /// Same name, different item (e.g. two IMG_0001.HEIC from different years in one month folder): add a suffix.
-    private static func uniqueURL(_ url: URL, itemId: String, expectedSize: Int64) -> URL {
+    private nonisolated static func uniqueURL(_ url: URL, itemId: String, expectedSize: Int64) -> URL {
         let fm = FileManager.default
         guard let existing = try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber,
               existing.int64Value != expectedSize else { return url }
@@ -1198,8 +1529,15 @@ struct BackupOptionsView: View {
     @AppStorage(Prefs.Key.chargingOnly) private var chargingOnly = false
     @AppStorage(Prefs.Key.mediaFilter) private var mediaFilter = Prefs.MediaFilter.all.rawValue
     @AppStorage(Prefs.Key.includeScreenshots) private var includeScreenshots = true
+    @AppStorage(Prefs.Key.skipScreenRecordings) private var skipScreenRecordings = false
+    @AppStorage(Prefs.Key.skipMessagingFolders) private var skipMessagingFolders = false
+    @AppStorage(Prefs.Key.quietHoursEnabled) private var quietHoursEnabled = false
+    @AppStorage(Prefs.Key.quietHoursStartHour) private var quietHoursStartHour = 23
+    @AppStorage(Prefs.Key.quietHoursEndHour) private var quietHoursEndHour = 7
     @AppStorage(Prefs.Key.notifyBackups) private var notifyBackups = false
     @AppStorage(Prefs.Key.autoBackup) private var autoBackup = false
+    @ObservedObject private var plus = PlusStore.shared
+    @State private var showPlusPaywall = false
     @State private var notificationsDenied = false
 
     // The few choices most people make sit on top; the rest is one tap away under More options, like Photos settings.
@@ -1207,7 +1545,15 @@ struct BackupOptionsView: View {
         Form {
             #if os(iOS)
             // Only with automatic backup on: "Working" next to a switch that's off read as a contradiction.
-            if autoBackup { Section { MinuteBackupRow() } }
+            if autoBackup {
+                Section {
+                    MinuteBackupRow()
+                } footer: {
+                    Text(AppEnvironment.shared.usesTelegram
+                         ? "Keep Background App Refresh on and don't swipe Lelvo closed. Telegram finishes larger batches while Lelvo is open or charging overnight on Wi-Fi."
+                         : "Keep Background App Refresh on and don't swipe Lelvo closed. Encrypted uploads continue automatically in the background.")
+                }
+            }
             #endif
             Section {
                 Toggle("Wi-Fi only", isOn: $wifiOnly)
@@ -1227,6 +1573,52 @@ struct BackupOptionsView: View {
                 Toggle("Screenshots", isOn: $includeScreenshots)
             } header: { Text("What to back up") } footer: {
                 Text("Applies to both automatic backup and Back up now. Choose Photos only to skip videos.")
+            }
+
+            if PlusStore.offered && PlusReleaseFlags.selectiveBackup {
+                Section {
+                    Toggle("Skip screen recordings", isOn: Binding(
+                        get: { skipScreenRecordings },
+                        set: { on in
+                            Haptics.selection()
+                            if on && !plus.isPlus { showPlusPaywall = true } else { skipScreenRecordings = on }
+                        }
+                    ))
+                    Toggle("Skip messaging folders", isOn: Binding(
+                        get: { skipMessagingFolders },
+                        set: { on in
+                            Haptics.selection()
+                            if on && !plus.isPlus { showPlusPaywall = true } else { skipMessagingFolders = on }
+                        }
+                    ))
+                    Toggle("Quiet hours", isOn: Binding(
+                        get: { quietHoursEnabled },
+                        set: { on in
+                            Haptics.selection()
+                            if on && !plus.isPlus { showPlusPaywall = true } else { quietHoursEnabled = on }
+                        }
+                    ))
+                    if quietHoursEnabled {
+                        Picker("Pause from", selection: $quietHoursStartHour) {
+                            ForEach(0..<24, id: \.self) { h in Text(String(format: "%02d:00", h)).tag(h) }
+                        }
+                        Picker("Resume at", selection: $quietHoursEndHour) {
+                            ForEach(0..<24, id: \.self) { h in Text(String(format: "%02d:00", h)).tag(h) }
+                        }
+                        if quietHoursStartHour == quietHoursEndHour {
+                            Text("Choose different pause and resume hours for quiet hours to take effect.")
+                                .font(.caption)
+                                .foregroundStyle(DS.ColorToken.attention)
+                        }
+                    }
+                } header: {
+                    HStack(spacing: 6) {
+                        Text("Selective rules & quiet hours")
+                        if !plus.isPlus { PlusBadge() }
+                    }
+                } footer: {
+                    Text("Skip WhatsApp, Telegram, Instagram, or screen recordings automatically, or pause automatic uploads during quiet hours. Manual backups always run.")
+                }
             }
 
             #if os(iOS)
@@ -1260,6 +1652,9 @@ struct BackupOptionsView: View {
                 Text("Hidden photos, a start date and video playback.")
             }
         }
+        .sheet(isPresented: $showPlusPaywall) {
+            PlusPaywallView(context: .selectiveBackup)
+        }
         .navigationTitle("Backup options")
     }
 }
@@ -1269,7 +1664,7 @@ struct MoreBackupOptionsView: View {
     @AppStorage(Prefs.Key.includeHidden) private var includeHidden = false
     @AppStorage(Prefs.Key.dateFromEnabled) private var dateFromEnabled = false
     @AppStorage(Prefs.Key.dateFrom) private var dateFrom: Double = Date().addingTimeInterval(-365 * 86400).timeIntervalSince1970
-    @AppStorage(Prefs.Key.streamingCopies) private var streamingCopies = true
+    @State private var streamingCopies = Prefs.streamingCopies
     @AppStorage(Prefs.Key.videoQuality) private var videoQuality = VideoQualityPreference.automatic.rawValue
     @AppStorage(Prefs.Key.loopVideos) private var loopVideos = false
 
@@ -1295,6 +1690,9 @@ struct MoreBackupOptionsView: View {
 
             Section {
                 Toggle("Make fast versions of videos", isOn: $streamingCopies)
+                    .onChange(of: streamingCopies) { _, enabled in
+                        Prefs.setStreamingCopies(enabled, for: StorageWords.current.kind)
+                    }
                 Picker("Play cloud videos", selection: $videoQuality) {
                     Text("Automatic").tag(VideoQualityPreference.automatic.rawValue)
                     Text("Original Quality").tag(VideoQualityPreference.original.rawValue)
@@ -1305,49 +1703,86 @@ struct MoreBackupOptionsView: View {
             }
         }
         .navigationTitle("More options")
+        .onAppear { streamingCopies = Prefs.streamingCopies }
     }
 }
 
-/// Cache sizes and clearing (moved off the main Settings page).
+/// Cache sizes, cloud library breakdown, fast video copy controls, and clearing (shared by iOS and macOS).
 struct StorageSettingsView: View {
     @AppStorage(Prefs.Key.cacheCapMB) private var cacheCapMB = 1000
     @AppStorage(Prefs.Key.thumbnailCacheMB) private var thumbnailCacheMB = 300
+    @State private var streamingCopies = Prefs.streamingCopies
+    @State private var secondaryStreamingCopies = true
     @State private var usage: CloudMediaService.CacheUsage?
-    @State private var mediaBreakdown: MediaBreakdown?
+    @ObservedObject private var models = SemanticModelManager.shared
+    @ObservedObject private var plus = PlusStore.shared
+    @ObservedObject private var multiCopy = MultiCopyService.shared
+    @State private var showSemanticPaywall = false
+    @State private var aiModelBytes: Int64 = 0
+    @State private var breakdown: CloudStorageBreakdown?
     @State private var clearing = false
+    @State private var showFastCopyInfo = false
+    @State private var confirmRemoveFastCopies = false
+    @State private var confirmRemoveSecondaryFastCopies = false
+    @State private var cleanupTask: Task<Void, Never>?
+    @State private var cleanupProgress: BackupEngine.FastVideoCleanupProgress?
+    @State private var cleanupResult: BackupEngine.FastVideoCleanupResult?
+    @State private var secondaryCleanupTask: Task<Void, Never>?
+    @State private var secondaryCleanupProgress: BackupEngine.FastVideoCleanupProgress?
+    @State private var secondaryCleanupResult: BackupEngine.FastVideoCleanupResult?
     private var env: AppEnvironment { AppEnvironment.shared }
 
-    private struct MediaBreakdown {
-        let photoBytes: Int64
-        let videoBytes: Int64
-        let liveBytes: Int64
-        let photoCount: Int
-        let videoCount: Int
-        let liveCount: Int
-        var total: Int64 { max(photoBytes + videoBytes + liveBytes, 1) }
+    private struct BreakdownRow: Identifiable {
+        let id: String
+        let title: String
+        let detail: String
+        let bytes: Int64
+        let color: Color
+    }
+
+    private func sortedBreakdownRows(_ mb: CloudStorageBreakdown) -> [BreakdownRow] {
+        var rows: [BreakdownRow] = []
+        if mb.videoCount > 0 {
+            rows.append(BreakdownRow(id: "videos", title: "Videos",
+                                     detail: "\(mb.videoCount.formatted()) · \(Format.bytes(mb.videoBytes))",
+                                     bytes: mb.videoBytes, color: DS.ColorToken.brand))
+        }
+        if mb.photoCount > 0 {
+            rows.append(BreakdownRow(id: "photos", title: "Photos",
+                                     detail: "\(mb.photoCount.formatted()) · \(Format.bytes(mb.photoBytes))",
+                                     bytes: mb.photoBytes, color: .teal))
+        }
+        if mb.liveCount > 0 {
+            rows.append(BreakdownRow(id: "live", title: "Live Photos",
+                                     detail: "\(mb.liveCount.formatted()) · \(Format.bytes(mb.liveBytes))",
+                                     bytes: mb.liveBytes, color: DS.ColorToken.attention))
+        }
+        if mb.fastVideoCount > 0 {
+            rows.append(BreakdownRow(id: "fast", title: "Fast video copies",
+                                     detail: "\(mb.fastVideoCount.formatted()) · \(Format.bytes(mb.fastVideoBytes))",
+                                     bytes: mb.fastVideoBytes, color: .purple))
+        }
+        if mb.previewBytes > 0 {
+            rows.append(BreakdownRow(id: "previews", title: "Thumbnails & previews",
+                                     detail: Format.bytes(mb.previewBytes),
+                                     bytes: mb.previewBytes, color: Color.secondary.opacity(0.5)))
+        }
+        return rows.sorted { $0.bytes > $1.bytes }
     }
 
     var body: some View {
         Form {
-            if let mb = mediaBreakdown, (mb.photoCount + mb.videoCount + mb.liveCount) > 0 {
+            if let mb = breakdown, (mb.photoCount + mb.videoCount + mb.liveCount) > 0 {
+                let rows = sortedBreakdownRows(mb)
+                let segments = rows.filter { $0.bytes > 0 }
                 Section {
                     GeometryReader { geo in
-                        let w = max(geo.size.width, 1)
+                        let usable = max(geo.size.width - CGFloat(max(segments.count - 1, 0)) * 2, 1)
                         HStack(spacing: 2) {
-                            if mb.videoBytes > 0 {
+                            ForEach(segments) { row in
                                 Rectangle()
-                                    .fill(DS.ColorToken.brand)
-                                    .frame(width: max(6, w * CGFloat(mb.videoBytes) / CGFloat(mb.total)))
-                            }
-                            if mb.photoBytes > 0 {
-                                Rectangle()
-                                    .fill(Color.teal)
-                                    .frame(width: max(6, w * CGFloat(mb.photoBytes) / CGFloat(mb.total)))
-                            }
-                            if mb.liveBytes > 0 {
-                                Rectangle()
-                                    .fill(DS.ColorToken.attention)
-                                    .frame(width: max(6, w * CGFloat(mb.liveBytes) / CGFloat(mb.total)))
+                                    .fill(row.color)
+                                    .frame(width: max(4, usable * CGFloat(row.bytes) / CGFloat(mb.total)))
                             }
                         }
                         .clipShape(Capsule())
@@ -1355,34 +1790,138 @@ struct StorageSettingsView: View {
                     .frame(height: 12)
                     .padding(.vertical, 4)
 
-                    LabeledContent {
-                        Text("\(mb.videoCount.formatted()) · \(Format.bytes(mb.videoBytes))").monospacedDigit().foregroundStyle(.secondary)
-                    } label: {
-                        HStack(spacing: 8) {
-                            Circle().fill(DS.ColorToken.brand).frame(width: 9, height: 9)
-                            Text("Videos")
-                        }
-                    }
-                    LabeledContent {
-                        Text("\(mb.photoCount.formatted()) · \(Format.bytes(mb.photoBytes))").monospacedDigit().foregroundStyle(.secondary)
-                    } label: {
-                        HStack(spacing: 8) {
-                            Circle().fill(Color.teal).frame(width: 9, height: 9)
-                            Text("Photos")
-                        }
-                    }
-                    if mb.liveCount > 0 {
+                    ForEach(rows) { row in
                         LabeledContent {
-                            Text("\(mb.liveCount.formatted()) · \(Format.bytes(mb.liveBytes))").monospacedDigit().foregroundStyle(.secondary)
+                            Text(row.detail).monospacedDigit().foregroundStyle(.secondary)
                         } label: {
                             HStack(spacing: 8) {
-                                Circle().fill(DS.ColorToken.attention).frame(width: 9, height: 9)
-                                Text("Live Photos")
+                                Circle().fill(row.color).frame(width: 9, height: 9)
+                                Text(row.title)
                             }
                         }
                     }
                 } header: { Text("Backed-up library breakdown") } footer: {
-                    Text("Total original size of items verified in \(StorageWords.current.yourLibrary).")
+                    Text("Verified files in \(StorageWords.current.yourLibrary), sorted by space used. Original photos and videos are never compressed.")
+                }
+
+                Section {
+                    Toggle(isOn: $streamingCopies) {
+                        HStack(spacing: 6) {
+                            Text("Fast video copies")
+                            Button {
+                                showFastCopyInfo = true
+                            } label: {
+                                Image(systemName: "info.circle")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("About fast video copies")
+                        }
+                    }
+                    .onChange(of: streamingCopies) { _, enabled in
+                        Prefs.setStreamingCopies(enabled, for: StorageWords.current.kind)
+                    }
+
+                    if cleanupTask != nil {
+                        VStack(alignment: .leading, spacing: 8) {
+                            let done = cleanupProgress?.done ?? 0
+                            let total = max(cleanupProgress?.total ?? mb.fastVideoCount, 1)
+                            ProgressView(value: Double(done), total: Double(total))
+                            HStack {
+                                Text("Removing \(done) of \(total)").font(.subheadline.monospacedDigit())
+                                Spacer()
+                                if let freed = cleanupProgress?.freedBytes, freed > 0 {
+                                    Text("\(Format.bytes(freed)) freed").font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                                }
+                            }
+                            if let p = cleanupProgress, !p.phase.isEmpty {
+                                Text(p.currentName.isEmpty ? p.phase : "\(p.phase) \(p.currentName)")
+                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                            }
+                        }
+                        Button("Stop", role: .destructive) { cleanupTask?.cancel() }
+                    } else if mb.fastVideoCount > 0 {
+                        Button(role: .destructive) {
+                            confirmRemoveFastCopies = true
+                        } label: {
+                            Text("Remove fast video copies (free \(Format.bytes(mb.fastVideoBytes)))")
+                        }
+                    }
+
+                    if let r = cleanupResult {
+                        if let stopReason = r.stopReason {
+                            Label(stopReason, systemImage: "exclamationmark.triangle.fill")
+                                .font(.footnote).foregroundStyle(.orange)
+                        } else if r.stopped {
+                            Label("Stopped after removing \(r.removed) (\(Format.bytes(r.freedBytes)) freed). You can continue anytime.", systemImage: "pause.circle.fill")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        } else if r.removed > 0 {
+                            Label("Removed \(r.removed) fast \(r.removed == 1 ? "copy" : "copies") (\(Format.bytes(r.freedBytes)) freed). Your originals were not touched.", systemImage: "checkmark.circle.fill")
+                                .font(.footnote).foregroundStyle(.green)
+                        }
+                    }
+                } header: { Text("Video playback copies (\(StorageWords.current.name))") } footer: {
+                    Text("Creates a small encrypted 720p copy (~3–5% extra space) for large videos so they start quickly on slow connections. Saved per storage—turn off anytime to upload originals only.")
+                }
+
+                if let secondary = multiCopy.secondaryDestination {
+                    let secUsage = multiCopy.secondaryFastVideoUsage
+                    Section {
+                        Toggle(isOn: $secondaryStreamingCopies) {
+                            HStack(spacing: 6) {
+                                Text("Fast video copies")
+                                Button {
+                                    showFastCopyInfo = true
+                                } label: {
+                                    Image(systemName: "info.circle")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("About fast video copies")
+                            }
+                        }
+                        .onChange(of: secondaryStreamingCopies) { _, enabled in
+                            Prefs.setStreamingCopies(enabled, for: secondary.location.kind)
+                            multiCopy.refreshVerifiedCount()
+                        }
+
+                        if secondaryCleanupTask != nil {
+                            VStack(alignment: .leading, spacing: 8) {
+                                let done = secondaryCleanupProgress?.done ?? 0
+                                let total = max(secondaryCleanupProgress?.total ?? secUsage.count, 1)
+                                ProgressView(value: Double(done), total: Double(total))
+                                HStack {
+                                    Text("Removing \(done) of \(total)").font(.subheadline.monospacedDigit())
+                                    Spacer()
+                                    if let freed = secondaryCleanupProgress?.freedBytes, freed > 0 {
+                                        Text("\(Format.bytes(freed)) freed").font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                                    }
+                                }
+                            }
+                            Button("Stop", role: .destructive) { secondaryCleanupTask?.cancel() }
+                        } else if secUsage.count > 0 {
+                            Button(role: .destructive) {
+                                confirmRemoveSecondaryFastCopies = true
+                            } label: {
+                                Text("Remove fast copies from \(secondary.displayName) (free \(Format.bytes(secUsage.bytes)))")
+                            }
+                        }
+
+                        if let r = secondaryCleanupResult {
+                            if let stopReason = r.stopReason {
+                                Label(stopReason, systemImage: "exclamationmark.triangle.fill")
+                                    .font(.footnote).foregroundStyle(.orange)
+                            } else if r.stopped {
+                                Label("Stopped after removing \(r.removed) (\(Format.bytes(r.freedBytes)) freed). You can continue anytime.", systemImage: "pause.circle.fill")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            } else if r.removed > 0 {
+                                Label("Removed \(r.removed) fast \(r.removed == 1 ? "copy" : "copies") from \(secondary.displayName) (\(Format.bytes(r.freedBytes)) freed). Originals were not touched.", systemImage: "checkmark.circle.fill")
+                                    .font(.footnote).foregroundStyle(.green)
+                            }
+                        }
+                    } header: { Text("Second copy playback (\(secondary.displayName))") } footer: {
+                        Text("Turn off to mirror originals only to \(secondary.displayName) and save space there while keeping fast playback on \(StorageWords.current.name).")
+                    }
                 }
             }
             Section {
@@ -1391,6 +1930,9 @@ struct StorageSettingsView: View {
                 LabeledContent(StorageWords.current.cachedFilesLabel, value: usage.map { Format.bytes($0.telegram) } ?? "…")
                 if let staging = usage?.staging, staging > 0 {
                     LabeledContent("Temporary upload files", value: Format.bytes(staging))
+                }
+                if aiModelBytes > 0 {
+                    LabeledContent("On-device search models", value: Format.bytes(aiModelBytes))
                 }
                 Button(clearing ? "Clearing…" : "Clear", role: .destructive) {
                     clearing = true
@@ -1406,6 +1948,85 @@ struct StorageSettingsView: View {
             } header: { Text("Used on this \(Device.name)") } footer: {
                 Text("Previews of cloud items you've viewed, kept so they open instantly next time. Clearing never touches your photos or your backup.")
             }
+            if PlusStore.offered && PlusReleaseFlags.smartSearch {
+                let spec = SemanticModelManager.mobileCLIP2Apple
+                let state = models.state(for: spec)
+                Section {
+                    switch state {
+                    case .notInstalled:
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Enhanced Search Model")
+                                Text("MobileCLIP2 · \(Format.bytes(spec.expectedBytes))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Download") {
+                                if plus.isPlus {
+                                    Haptics.selection()
+                                    models.download(spec)
+                                } else {
+                                    showSemanticPaywall = true
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    case .downloading(let progress):
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("Downloading model…")
+                                Spacer()
+                                Text("\(Int((progress * 100).rounded()))%")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            ProgressView(value: progress)
+                            Button("Cancel", role: .destructive) {
+                                models.cancelDownload(spec)
+                            }
+                            .font(.footnote)
+                        }
+                    case .verifying:
+                        HStack(spacing: DS.Spacing.sm) {
+                            ProgressView().controlSize(.small)
+                            Text("Verifying checksum and unpacking…")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    case .ready:
+                        HStack {
+                            Label("Ready on this \(Device.name)", systemImage: "checkmark.circle.fill")
+                                .foregroundStyle(DS.ColorToken.verified)
+                            Spacer()
+                            Button("Remove", role: .destructive) {
+                                Haptics.selection()
+                                models.deleteModel(spec)
+                                refresh()
+                            }
+                            .font(.footnote)
+                        }
+                    case .failed(let message):
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(message)
+                                .font(.footnote)
+                                .foregroundStyle(DS.ColorToken.destructive)
+                            Button("Try again") {
+                                models.download(spec)
+                            }
+                            .font(.footnote.weight(.semibold))
+                        }
+                    }
+                } header: {
+                    HStack(spacing: 6) {
+                        Text("On-device search model")
+                        if !plus.isPlus { PlusBadge() }
+                    }
+                } footer: {
+                    Text("Downloads once over Wi-Fi from GitHub Releases and verifies its SHA-256 checksum on this \(Device.name). Photos and queries never leave your device.")
+                }
+            }
             Section {
                 Picker("Viewed photos & videos", selection: $cacheCapMB) {
                     ForEach([250, 500, 1000, 2000, 5000], id: \.self) { mb in Text(mb >= 1000 ? "\(mb / 1000) GB" : "\(mb) MB").tag(mb) }
@@ -1418,34 +2039,164 @@ struct StorageSettingsView: View {
             }
         }
         .navigationTitle("Storage")
-        .task { refresh() }
+        .task {
+            streamingCopies = Prefs.streamingCopies
+            if let secKind = multiCopy.secondaryDestination?.location.kind {
+                secondaryStreamingCopies = Prefs.streamingCopies(for: secKind)
+            }
+            refresh()
+        }
+        .onDisappear {
+            cleanupTask?.cancel()
+            secondaryCleanupTask?.cancel()
+        }
         .onChange(of: cacheCapMB) { _, _ in Task { await env.enforceCacheLimits(); refresh() } }
         .onChange(of: thumbnailCacheMB) { _, _ in Task { await env.enforceCacheLimits(); refresh() } }
+        .onChange(of: models.states[SemanticModelManager.mobileCLIP2Apple.id]) { _, newState in
+            if case .ready = newState {
+                Haptics.success()
+                refresh()
+            }
+        }
+        .sheet(isPresented: $showSemanticPaywall) {
+            PlusPaywallView(context: .smartSearch)
+        }
+        .sheet(isPresented: $showFastCopyInfo) {
+            FastVideoCopiesInfoSheet()
+        }
+        .confirmationDialog("Remove fast video copies?", isPresented: $confirmRemoveFastCopies, titleVisibility: .visible) {
+            Button("Remove and turn off", role: .destructive) {
+                streamingCopies = false
+                Prefs.setStreamingCopies(false, for: StorageWords.current.kind)
+                startFastCopyCleanup()
+            }
+            Button("Remove only", role: .destructive) {
+                startFastCopyCleanup()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Frees about \(Format.bytes(breakdown?.fastVideoBytes ?? 0)) in \(StorageWords.current.yourLibrary). Your original videos are never changed or deleted. Large 4K videos may take longer to start on slow connections.")
+        }
+        .confirmationDialog("Remove fast copies from \(multiCopy.secondaryProviderName)?", isPresented: $confirmRemoveSecondaryFastCopies, titleVisibility: .visible) {
+            Button("Remove and turn off", role: .destructive) {
+                if let secKind = multiCopy.secondaryDestination?.location.kind {
+                    secondaryStreamingCopies = false
+                    Prefs.setStreamingCopies(false, for: secKind)
+                    multiCopy.refreshVerifiedCount()
+                }
+                startSecondaryFastCopyCleanup()
+            }
+            Button("Remove only", role: .destructive) {
+                startSecondaryFastCopyCleanup()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Frees about \(Format.bytes(multiCopy.secondaryFastVideoUsage.bytes)) in \(multiCopy.secondaryProviderName). Your original videos in both clouds are never changed or deleted.")
+        }
+    }
+
+    private func startSecondaryFastCopyCleanup() {
+        secondaryCleanupResult = nil
+        let total = multiCopy.secondaryFastVideoUsage.count
+        secondaryCleanupProgress = BackupEngine.FastVideoCleanupProgress(done: 0, total: total, freedBytes: 0, currentName: "", phase: "Starting…")
+        secondaryCleanupTask = Task {
+            let outcome = await multiCopy.removeSecondaryFastVideoCopies { p in
+                Task { @MainActor in secondaryCleanupProgress = p }
+            }
+            secondaryCleanupResult = outcome
+            secondaryCleanupTask = nil
+            secondaryCleanupProgress = nil
+            if outcome.stopReason == nil && !outcome.stopped && outcome.failed == 0 {
+                Haptics.success()
+            }
+        }
+    }
+
+    private func startFastCopyCleanup() {
+        cleanupResult = nil
+        let total = breakdown?.fastVideoCount ?? 0
+        cleanupProgress = BackupEngine.FastVideoCleanupProgress(done: 0, total: total, freedBytes: 0, currentName: "", phase: "Starting…")
+        cleanupTask = Task {
+            #if os(iOS)
+            IdleTimerHold.set("fastCopyCleanup", true)
+            defer { IdleTimerHold.set("fastCopyCleanup", false) }
+            #else
+            let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: "Removing fast video copies")
+            defer { ProcessInfo.processInfo.endActivity(activity) }
+            #endif
+            let outcome = await Task.detached(priority: .utility) {
+                await AppEnvironment.shared.engine.removeFastVideoCopies { p in
+                    Task { @MainActor in cleanupProgress = p }
+                }
+            }.value
+            cleanupResult = outcome
+            cleanupTask = nil
+            cleanupProgress = nil
+            refresh()
+            if outcome.stopReason == nil && !outcome.stopped && outcome.failed == 0 {
+                Haptics.success()
+            }
+        }
     }
 
     private func refresh() {
         Task.detached {
             let u = AppEnvironment.shared.media.cacheUsage
+            let modelBytes = SemanticModelManager.installedBytes()
             let items = (try? AppEnvironment.shared.store.items(status: .backedUp)) ?? []
-            var pBytes: Int64 = 0, vBytes: Int64 = 0, lBytes: Int64 = 0
-            var pCount = 0, vCount = 0, lCount = 0
-            for item in items {
-                let sz = item.fileSize + (item.pairedVideoSize ?? 0)
-                if (item.duration ?? 0) > 0 && item.pairedVideoSize == nil {
-                    vBytes += sz; vCount += 1
-                } else if item.pairedVideoSize != nil {
-                    lBytes += sz; lCount += 1
-                } else {
-                    pBytes += sz; pCount += 1
-                }
-            }
-            let breakdown = MediaBreakdown(
-                photoBytes: pBytes, videoBytes: vBytes, liveBytes: lBytes,
-                photoCount: pCount, videoCount: vCount, liveCount: lCount
-            )
+            let computed = CloudStorageBreakdown.compute(from: items)
             await MainActor.run {
                 usage = u
-                mediaBreakdown = breakdown
+                aiModelBytes = modelBytes
+                breakdown = computed
+            }
+        }
+    }
+}
+
+/// Plain-English explanation of why fast video copies exist, how little space they use, and how to manage them across
+/// Telegram, Google Drive, and other storage providers.
+private struct FastVideoCopiesInfoSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Label("Lelvo is end-to-end encrypted with no servers. Your storage provider only ever sees encrypted files, so no server can read your videos to transcode 480p or 720p streams on the fly.", systemImage: "lock.shield")
+                    Label("Instead, Lelvo creates one compact encrypted 720p copy (~3–5% of a 4K video's size) on your device, giving you fast startup and smooth playback without giving up privacy.", systemImage: "bolt.fill")
+                    Label("Your original video is always kept untouched. Saving, sharing, and restoring always use the full original file.", systemImage: "checkmark.shield")
+                } header: { Text("Why Lelvo uses fast copies") }
+
+                Section {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Telegram").font(.headline)
+                        Text("Recommended on. No per-GB storage bill, and helps large videos play smoothly.").font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Google Drive").font(.headline)
+                        Text("Recommended on for 4K and large videos (~3–5% extra space) so playback doesn't stall on mobile data or slower connections. Turn off anytime to save Drive space.").font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Bring Your Own Storage (S3, R2, NAS, WebDAV)").font(.headline)
+                        Text("Each storage remembers its own setting. Fast self-managed storage can stream 4K originals directly with this off, or keep it on for smooth 4G playback.").font(.subheadline).foregroundStyle(.secondary)
+                    }
+                } header: { Text("Per-storage control") }
+
+                Section {
+                    Text("Turning off Fast video copies stops Lelvo from creating new copies on future uploads for this storage. To reclaim space from older uploads, tap Remove fast video copies on the Storage screen. Every removal verifies that your original video is complete first.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                } header: { Text("Turning off or removing copies") }
+            }
+            .navigationTitle("Fast video copies")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
             }
         }
     }

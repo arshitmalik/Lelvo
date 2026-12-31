@@ -24,7 +24,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -43,6 +46,8 @@ import app.lelvo.android.timeline.listTint
 import app.lelvo.android.ui.theme.Lelvo
 import app.lelvo.core.index.ItemStatus
 import app.lelvo.core.index.GalleryEntry
+import app.lelvo.data.PlusReleaseFlags
+import app.lelvo.data.PlusStore
 import app.lelvo.data.media.MediaDetails
 import java.time.Instant
 import java.time.ZoneId
@@ -62,6 +67,7 @@ internal fun InfoSheet(entry: GalleryEntry, onDismiss: () -> Unit) {
     val locale = context.resources.configuration.locales[0]
     val item = entry.item
     val asset = entry.asset
+    var editingMetadata by remember { mutableStateOf(false) }
     // The file itself has the camera and, on the phone, the folder; a cloud photo only once it was opened.
     val details by produceState(MediaDetails(), entry.id) {
         value = when {
@@ -135,7 +141,15 @@ internal fun InfoSheet(entry: GalleryEntry, onDismiss: () -> Unit) {
                 item.verifiedAt?.let { Row(R.drawable.ic_check_circle, "Verified", DateUtils.getRelativeTimeSpanString(it).toString()) }
                 item.lastError?.let { Row(R.drawable.ic_error, it, null, tint = Lelvo.colors.orange) }
             }
+            if (PlusStore.OFFERED && PlusReleaseFlags.METADATA_EDITOR && item != null && !app.lockedFolder.hidesFromTimeline(entry)) {
+                Row(R.drawable.ic_edit, "Edit date & location", "Fix taken date or GPS coordinates") {
+                    editingMetadata = true
+                }
+            }
         }
+    }
+    if (editingMetadata) {
+        EditMetadataDialog(entry = entry, onDismiss = { editingMetadata = false })
     }
 }
 

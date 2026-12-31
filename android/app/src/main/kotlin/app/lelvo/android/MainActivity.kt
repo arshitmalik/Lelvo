@@ -3,6 +3,8 @@ package app.lelvo.android
 import app.lelvo.android.background.BackupScheduler
 import app.lelvo.android.backup.KeepScreenOnHold
 import app.lelvo.android.backup.SaveAllScreen
+import app.lelvo.android.brand.StaticMark
+import app.lelvo.android.collections.confirmLockIntent
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -48,8 +50,11 @@ import app.lelvo.android.library.ScanningScreen
 import app.lelvo.android.library.LibrarySetup
 import app.lelvo.android.library.RecoveryKeyScreen
 import app.lelvo.android.settings.LibrariesScreen
+import app.lelvo.android.settings.OtherStorageSheet
+import app.lelvo.android.settings.PlusPaywallSheet
 import app.lelvo.android.settings.SettingsInfo
 import app.lelvo.android.settings.SettingsScreen
+import app.lelvo.data.PlusFeature
 import app.lelvo.android.brand.LaunchHost
 import app.lelvo.android.collections.AllCollectionsScreen
 import app.lelvo.core.index.GalleryFilter
@@ -58,12 +63,14 @@ import app.lelvo.android.collections.CollectionsScreen
 import app.lelvo.android.backup.DuplicatesScreen
 import app.lelvo.android.collections.MapPreview
 import app.lelvo.core.support.AppLog
+import app.lelvo.core.support.LockedFolderPolicy
 import app.lelvo.android.collections.PhotoMapScreen
 import app.lelvo.android.collections.MemoriesScreen
 import app.lelvo.android.collections.MemoriesSettingsScreen
 import app.lelvo.android.collections.MemoryStoryScreen
 import app.lelvo.android.collections.RecentlyDeletedScreen
 import app.lelvo.android.collections.LockedFolderScreen
+import app.lelvo.android.collections.PeopleScreen
 import app.lelvo.android.shell.AppShell
 import app.lelvo.android.shell.CommunityNote
 import app.lelvo.android.shell.MessageHost
@@ -108,6 +115,11 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         handleAction(intent)
         if (BuildConfig.DEBUG) debugMessage(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        (application as LelvoApp).plus.refresh()
     }
 
     /** The launcher shortcuts and the backup notification (iOS's Shortcuts actions open the app the same way). */
@@ -249,11 +261,68 @@ class MainActivity : ComponentActivity() {
                 onDispose { KeepScreenOnHold.set(window, "backup", false) }
             }
             LelvoTheme { LaunchHost(play = opening) {
+                val appLockEnabled by produceState(app.prefs.appLockEnabled) {
+                    app.prefs.changes().collect { value = app.prefs.appLockEnabled }
+                }
+                val appLockUnlocked by app.lockedFolder.appLockUnlocked.collectAsState()
+                val lockedFolderUnlocked by app.lockedFolder.unlockedThisSession.collectAsState()
+                androidx.compose.runtime.DisposableEffect(appLockEnabled, lockedFolderUnlocked) {
+                    if (LockedFolderPolicy.shouldKeepWindowSecure(appLockEnabled, lockedFolderUnlocked)) {
+                        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                    } else {
+                        window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                    }
+                    onDispose { }
+                }
+                val km = remember { getSystemService(android.app.KeyguardManager::class.java) }
+                val needsAppLock = appLockEnabled && !appLockUnlocked && (km?.isDeviceSecure == true)
+                var didAutoPromptAppLock by remember { mutableStateOf(false) }
+                val appUnlockLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+                    androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult(),
+                ) { res ->
+                    if (res.resultCode == RESULT_OK) {
+                        app.lockedFolder.markAppUnlocked()
+                    }
+                }
+                LaunchedEffect(needsAppLock) {
+                    if (!needsAppLock) {
+                        didAutoPromptAppLock = false
+                    } else if (!didAutoPromptAppLock) {
+                        didAutoPromptAppLock = true
+                        confirmLockIntent(this@MainActivity, "Unlock Lelvo")
+                            ?.let {
+                                app.lockedFolder.suppressNextBackgroundLock()
+                                appUnlockLauncher.launch(it)
+                            }
+                    }
+                }
+                if (needsAppLock) {
+                    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                        Column(
+                            Modifier.fillMaxSize().padding(28.dp),
+                            verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            StaticMark(width = 48.dp)
+                            Text("Lelvo is locked", style = MaterialTheme.typography.titleLarge)
+                            androidx.compose.material3.Button(onClick = {
+                                confirmLockIntent(this@MainActivity, "Unlock Lelvo")
+                                    ?.let {
+                                        app.lockedFolder.suppressNextBackgroundLock()
+                                        appUnlockLauncher.launch(it)
+                                    }
+                            }) {
+                                Text("Unlock")
+                            }
+                        }
+                    }
+                } else {
                 val step by app.telegram.auth.collectAsState()
                 val demo by app.demo.active.collectAsState()
                 val resetting by app.model.resetting.collectAsState()
                 val session by app.model.sessionId.collectAsState()
                 val driveSignedIn by app.model.driveSignedIn.collectAsState()
+                val customKind by app.model.customStorageKind.collectAsState()
                 val copy = if (BuildConfig.DEBUG) {
                     onboardingCopyOverride.value ?: OnboardingCopy.release
                 } else {
@@ -261,13 +330,13 @@ class MainActivity : ComponentActivity() {
                 }
                 // A new session id rebuilds everything below, so nothing of the old account stays in memory.
                 key(session) {
-                    val hasDriveLibrary = !app.library.usesTelegram && app.library.isConfigured
+                    val hasCloudLibrary = !app.library.usesTelegram && app.library.isConfigured
                     when {
                         // Sign-in shows at once while the wipe finishes; it waits there until reset finishes.
                         resetting -> SignInScreen(app.telegram, AuthStep.LoggingOut, app.demo)
                         // In the demo nothing talks to Telegram, so its sign-in state doesn't matter.
                         demo -> Library(app)
-                        step == AuthStep.Ready || driveSignedIn || hasDriveLibrary -> LibraryFlow(app)
+                        step == AuthStep.Ready || driveSignedIn || customKind != null || hasCloudLibrary -> LibraryFlow(app)
                         else -> SignedOut(app, step, copy)
                     }
                 }
@@ -282,6 +351,7 @@ class MainActivity : ComponentActivity() {
                 if (BuildConfig.DEBUG) introPreview.value?.let { p -> key(p, copy) {
                     IntroScreen(app.photos, p, copy = copy, onPage = {}, onFinish = { introPreview.value = null })
                 } }
+                }
             } }
         }
     }
@@ -295,6 +365,9 @@ class MainActivity : ComponentActivity() {
 private fun SignedOut(app: LelvoApp, step: AuthStep, copy: OnboardingCopy) {
     var page by rememberSaveable { mutableIntStateOf(0) }
     var showChooser by rememberSaveable { mutableStateOf(false) }
+    var showOtherStorage by rememberSaveable { mutableStateOf(false) }
+    var showPlusPaywall by rememberSaveable { mutableStateOf(false) }
+    val isPlus by app.plus.isPlus.collectAsState()
     // Change storage and Delete library sign out first, then open the chooser here (iOS `showStorageChooser`).
     val chooserRequested by app.model.storageChooserRequested.collectAsState()
     LaunchedEffect(chooserRequested) {
@@ -349,11 +422,12 @@ private fun SignedOut(app: LelvoApp, step: AuthStep, copy: OnboardingCopy) {
                 StorageChooserSheet(
                     copy = copy,
                     driveAvailable = app.drive.isAvailable,
+                    isPlus = isPlus,
                     onSelect = { kind ->
                         showChooser = false
                         when (kind) {
                             StorageKind.Telegram -> {
-                                app.model.librarySetup.forDrive = false
+                                app.model.librarySetup.storageKind = StorageKind.Telegram
                                 app.telegram.start()
                                 app.model.telegramSignInRequested.value = true
                             }
@@ -364,12 +438,45 @@ private fun SignedOut(app: LelvoApp, step: AuthStep, copy: OnboardingCopy) {
                                     Messages.show(Messages.Style.Info, "Not available in this build yet")
                                 }
                             }
+                            StorageKind.S3, StorageKind.WebDAV -> {
+                                if (isPlus) {
+                                    showOtherStorage = true
+                                } else {
+                                    showPlusPaywall = true
+                                }
+                            }
                             StorageKind.LelvoCloud -> {
                                 Messages.show(Messages.Style.Info, "Not available in this build yet")
                             }
                         }
                     },
                     onDismiss = { showChooser = false },
+                    onSelectOther = {
+                        showChooser = false
+                        if (isPlus) {
+                            showOtherStorage = true
+                        } else {
+                            showPlusPaywall = true
+                        }
+                    },
+                )
+            }
+            if (showOtherStorage) {
+                OtherStorageSheet(
+                    app = app,
+                    onConnected = { kind ->
+                        showOtherStorage = false
+                        app.model.librarySetup.storageKind = kind
+                        app.model.customStorageKind.value = kind
+                    },
+                    onDismiss = { showOtherStorage = false },
+                )
+            }
+            if (showPlusPaywall) {
+                PlusPaywallSheet(
+                    app = app,
+                    feature = PlusFeature.S3Storage,
+                    onDismiss = { showPlusPaywall = false },
                 )
             }
         }
@@ -398,10 +505,19 @@ private fun LibraryFlow(app: LelvoApp) {
     changes.let {
         val key = recovery
         when {
-            key != null -> RecoveryKeyScreen(key, onSaveOnDevice = { app.library.saveRecoveryKey(key) }) { app.model.pendingRecoveryKey.value = null; changes++ }
+            key != null -> RecoveryKeyScreen(
+                key,
+                initiallySaved = app.library.hasSavedRecoveryKey,
+                cloudBackupSupported = app.library.isCloudKeyBackupKnownAvailable,
+                doneTitle = "Continue",
+                onSaveOnDevice = { app.library.saveRecoveryKeyWithCloud(key) },
+            ) { app.model.pendingRecoveryKey.value = null; changes++ }
             !app.library.isConfigured -> LibraryScreen(
-                setup, onChosen = { changes++ }, onSignOut = signOut,
+                setup = setup,
+                onChosen = { changes++ },
                 onCreated = { app.model.pendingRecoveryKey.value = it; changes++ },
+                onSignOut = signOut,
+                app = app,
             )
             !app.library.isUnlocked -> UnlockScreen(setup, onUnlocked = { changes++ }, onBack = {
                 app.library.forget(); setup.passphrase = ""; setup.error = null; changes++
@@ -439,6 +555,14 @@ private fun Library(
     onTurnOnBackup: (() -> Unit)? = null,
 ) {
     var open by remember { mutableStateOf<Pair<List<GalleryEntry>, Int>?>(null) }
+    var openFromLocked by remember { mutableStateOf(false) }
+    val lockedUnlocked by app.lockedFolder.unlockedThisSession.collectAsState()
+    LaunchedEffect(lockedUnlocked, openFromLocked) {
+        if (openFromLocked && !lockedUnlocked) {
+            open = null
+            openFromLocked = false
+        }
+    }
     var settings by rememberSaveable { mutableStateOf(false) }
     var checking by rememberSaveable { mutableStateOf(false) }
     var backgroundLab by rememberSaveable { mutableStateOf(false) }
@@ -528,8 +652,15 @@ private fun Library(
                         CollectionPage.Duplicates -> DuplicatesScreen(app, onBack = closePage)
                         CollectionPage.SaveAll -> SaveAllScreen(app, closePage)
                         CollectionPage.Locked -> LockedFolderScreen(
-                            app, onBack = closePage,
-                            onOpenPro = { /* Settings → Pro; open settings for now */ settings = true; pages = emptyList() },
+                            app,
+                            onOpen = { list, index -> openFromLocked = true; open = list to index },
+                            onBack = closePage,
+                            onOpenPlus = { settings = true; pages = emptyList() },
+                        )
+                        CollectionPage.People -> PeopleScreen(
+                            app = app,
+                            onOpen = { list, index -> open = list to index },
+                            onBack = closePage,
                         )
                         is CollectionPage.Story -> MemoryStoryScreen(
                             app, page,
@@ -540,7 +671,9 @@ private fun Library(
                 }
             }
         }
-        open?.let { (list, index) -> ViewerScreen(list, index, onClose = { open = null }) }
+        open?.let { (list, index) ->
+            ViewerScreen(list, index, onClose = { open = null; openFromLocked = false })
+        }
         if (settings) {
             val info by produceState(SettingsInfo("", ""), real, libraries) {
                 value = if (!real) SettingsInfo("Demo account", "Demo library") else SettingsInfo(app.accountName(), app.libraryTitle())

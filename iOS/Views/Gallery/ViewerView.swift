@@ -76,9 +76,11 @@ struct ViewerView: View {
     @State private var favoriteOverrides: [String: Bool] = [:]
     /// Entries saved to Photos or deleted from device/cloud during this viewer session (since `entries` is a snapshot).
     @State private var savedIds: Set<String> = []
+    @State private var savedAssetIds: [String: String] = [:]
     @State private var deletedDeviceIds: Set<String> = []
     @State private var deletedCloudIds: Set<String> = []
     @State private var share: ShareItems?
+    @State private var showCreateShareLink = false
     @State private var message: GalleryAlert?
     @State private var busy = false
     @State private var confirmDelete = false
@@ -88,6 +90,7 @@ struct ViewerView: View {
     @State private var transferTask: Task<Void, Never>?
     @StateObject private var videos = ViewerVideoSessions()
     @State private var prefetcher = NeighbourPrefetcher()
+    @State private var photoPrefetchTask: Task<Void, Never>?
     @Environment(\.dismiss) private var dismiss
 
     /// Set when presented from UIKit (the grid); SwiftUI presentations use `dismiss`.
@@ -153,6 +156,8 @@ struct ViewerView: View {
         }
         .onDisappear {
             prefetcher.cancel()
+            photoPrefetchTask?.cancel()
+            photoPrefetchTask = nil
             transferTask?.cancel()
             transferTask = nil
             videos.closeAll()
@@ -168,9 +173,20 @@ struct ViewerView: View {
             if !zoomed && !showInfo { showInfo = true }
         }))
         .sheet(isPresented: $showInfo) {
-            if let current { InfoSheet(entry: current).presentationDetents([.medium, .large]) }
+            if let current {
+                InfoSheet(entry: current, badgeOverride: effectiveBadge(for: current))
+                    .presentationDetents([.medium, .large])
+            }
         }
-        .sheet(item: $share) { ActivityView(items: $0.urls).presentationDetents([.medium, .large]) }
+        .sheet(isPresented: $showCreateShareLink) {
+            if let current {
+                CreateShareLinkSheet(
+                    entries: [current],
+                    defaultTitle: current.item?.filename ?? "Shared photo"
+                )
+            }
+        }
+        .sheet(item: $share) { ActivityView(items: $0.urls, onComplete: $0.cleanup).presentationDetents([.medium, .large]) }
         .alert(item: $message) { a in Alert(title: Text(a.title), message: Text(a.message)) }
     }
 
@@ -190,6 +206,7 @@ struct ViewerView: View {
 
             Group {
                 if let current {
+                    let badge = effectiveBadge(for: current)
                     VStack(spacing: 1) {
                         Text(Format.date(current.date, style: .medium, time: .none))
                             .font(.subheadline.weight(.semibold))
@@ -198,8 +215,8 @@ struct ViewerView: View {
                         HStack(spacing: 4) {
                             Text(Format.date(current.date, style: .none, time: .short))
                                 .lineLimit(1)
-                            Image(systemName: current.badge.symbol).foregroundStyle(current.badge.tint)
-                                .accessibilityLabel(current.badge.label)
+                            Image(systemName: badge.symbol).foregroundStyle(badge.tint)
+                                .accessibilityLabel(badge.label)
                         }
                         .font(.caption)
                     }
@@ -217,8 +234,15 @@ struct ViewerView: View {
                     Menu {
                         Button("Info", systemImage: "info.circle") { showInfo = true }
                         if !current.isVideo {
-                            Button("Share Without Location", systemImage: "location.slash") {
+                            Button("Share without location & info", systemImage: "location.slash") {
                                 transferTask = Task { await shareCurrent(stripLocation: true) }
+                            }
+                        }
+                        if PlusStore.offered && PlusReleaseFlags.encryptedSharing,
+                           StorageCapabilities.forKind(AppEnvironment.shared.library.location?.kind ?? .telegram).supportsPublicShareLinks
+                            || GoogleSignIn.isSignedIn {
+                            Button("Create Encrypted Link", systemImage: "link.badge.plus") {
+                                showCreateShareLink = true
                             }
                         }
                         Button("Copy", systemImage: "doc.on.clipboard") {
@@ -266,11 +290,23 @@ struct ViewerView: View {
         return entry.item?.locked == true || LockedFolderStore.shared.hidesFromTimeline(entry)
     }
 
+    private func effectiveBadge(for entry: GalleryEntry) -> BackupBadge {
+        let hasDevice = (entry.asset != nil || savedIds.contains(entry.id)) && !deletedDeviceIds.contains(entry.id)
+        if deletedCloudIds.contains(entry.id) { return .phoneOnly }
+        guard let item = entry.item else { return .phoneOnly }
+        if item.status == .backedUp {
+            if item.sizeClass == .uploadOnly { return .viewNeedsV2 }
+            return hasDevice ? .backedUp : .cloudOnly
+        }
+        return entry.badge
+    }
+
     private var bottomBar: some View {
         let locked = isLockedEntry(current)
         let deviceDeleted = current.map { deletedDeviceIds.contains($0.id) } ?? false
         let cloudDeleted = current.map { deletedCloudIds.contains($0.id) } ?? false
-        let hasDeviceCopy = current?.asset != nil && !deviceDeleted
+        let alreadySaved = current.map { savedIds.contains($0.id) } ?? false
+        let hasDeviceCopy = ((current?.asset != nil) || alreadySaved) && !deviceDeleted
         let hasCloudCopy = AppModel.shared.onboardingComplete && !cloudDeleted && current?.item?.status == .backedUp
         let canDelete = hasDeviceCopy || hasCloudCopy
         return VStack(spacing: 10) {
@@ -385,32 +421,51 @@ struct ViewerView: View {
     }
 
     /// Fetches the start of adjacent cloud videos and pre-decodes adjacent photos into RAM so swiping lands in 0 ms
-    /// without slowing down the item currently on screen.
+    /// without stealing bandwidth from the item currently on screen.
     private func prefetchNeighbours(of id: String?) {
+        photoPrefetchTask?.cancel()
+        photoPrefetchTask = nil
         guard let id, let i = entries.firstIndex(where: { $0.id == id }) else { prefetcher.cancel(); return }
         let cur = entries[i]
         debugLog("Viewer page: \(i)/\(entries.count) kind=\(cur.isVideo ? "video" : "photo") cloudOnly=\(cur.isCloudOnly) sizeKB=\((cur.item?.fileSize ?? 0) >> 10) hasSP=\(cur.item?.hasStreamingCopy == true) hasD=\(cur.item?.hasScreenCopy == true) net=\(NetworkStatus.shared.isExpensive ? "cellular" : "wifi")")
         let screen = UIScreen.main.bounds.size
         let scale = max(UIScreen.main.scale, 2)
         let target = CGSize(width: screen.width * scale, height: screen.height * scale)
-        // Pre-decode adjacent photos & Live Photos (local and cloud) into RAM for instant swipes.
-        // On cellular (when Low Data Mode is off), only the single next photo (i + 1) is prefetched.
-        for j in [i + 1, i - 1, i + 2] where entries.indices.contains(j) {
-            let e = entries[j]
-            if !e.isVideo {
-                IOSViewerImageCache.shared.preload(e, target: target, allowCellular: j == i + 1)
+        // Wait for the current cloud photo or video to finish loading before preloading neighbour photos so 100% of
+        // network bandwidth goes to what the user tapped first (instead of 3 parallel neighbour downloads competing).
+        let photoNeighbours: [(entry: GalleryEntry, allowCellular: Bool)] = [i + 1, i - 1, i + 2]
+            .filter { entries.indices.contains($0) && !entries[$0].isVideo }
+            .map { (entries[$0], $0 == i + 1) }
+        let videos = self.videos
+        if !photoNeighbours.isEmpty {
+            photoPrefetchTask = Task { @MainActor in
+                if cur.isCloudOnly {
+                    let deadline = Date().addingTimeInterval(8)
+                    while Date() < deadline {
+                        if Task.isCancelled { return }
+                        if cur.isVideo {
+                            if videos.sessions[cur.id]?.player.currentItem?.hasPlentyBuffered == true { break }
+                        } else if IOSViewerImageCache.shared.image(for: cur.id) != nil {
+                            break
+                        }
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                    }
+                }
+                for (entry, allowCellular) in photoNeighbours {
+                    if Task.isCancelled { return }
+                    IOSViewerImageCache.shared.preload(entry, target: target, allowCellular: allowCellular)
+                }
             }
         }
-        // Cloud videos (their start): the next one first, once the active video has plenty buffered.
+        // Cloud videos (their start): the next one first, once the active item is ready.
         let items = [i + 1, i - 1].filter(entries.indices.contains).compactMap { j -> MediaItem? in
             guard let item = entries[j].item, entries[j].isCloudOnly, item.kind == .video, item.isViewableFromCloud else { return nil }
             return item
         }
-        let current = entries[i]
-        let videos = self.videos
         prefetcher.schedule(items) {
-            guard current.isCloudOnly, current.isVideo else { return true }
-            return videos.sessions[current.id]?.player.currentItem?.hasPlentyBuffered == true
+            guard cur.isCloudOnly else { return true }
+            if cur.isVideo { return videos.sessions[cur.id]?.player.currentItem?.hasPlentyBuffered == true }
+            return IOSViewerImageCache.shared.image(for: cur.id) != nil
         }
     }
 
@@ -418,7 +473,7 @@ struct ViewerView: View {
         if !AppModel.shared.onboardingComplete {
             // ViewerView is presented modally over RootView, so dismiss it before RootView opens the storage chooser sheet.
             close()
-            Task { try? await Task.sleep(for: .milliseconds(350)); AppModel.shared.showStorageChooser = true }
+            Task { try? await Task.sleep(for: .milliseconds(350)); AppModel.shared.openStorageChooser() }
             return
         }
         Task {
@@ -455,43 +510,35 @@ struct ViewerView: View {
         do {
             var url = try await GalleryActions.shareableFile(for: current, original: original) { p in report(p, to: started) }
             try Task.checkCancellation()
+            var safeShareDir: URL?
             if stripLocation {
+                let sourceURL = url
                 url = try await Task.detached(priority: .userInitiated) {
-                    try Self.stripGPSMetadata(from: url)
+                    defer { try? FileManager.default.removeItem(at: sourceURL.deletingLastPathComponent()) }
+                    let dir = try HandOffFiles.makeSafeShareDirectory()
+                    let ext = sourceURL.pathExtension.isEmpty ? "jpg" : sourceURL.pathExtension
+                    let base = sourceURL.deletingPathExtension().lastPathComponent
+                    let dest = dir.appendingPathComponent("\(base)-safe.\(ext)")
+                    do {
+                        try SafeShareService.stripMetadata(from: sourceURL, to: dest)
+                        return dest
+                    } catch {
+                        try? FileManager.default.removeItem(at: dir)
+                        throw error
+                    }
                 }.value
+                safeShareDir = url.deletingLastPathComponent()
             }
             try Task.checkCancellation()
-            share = ShareItems(urls: [url])
+            share = ShareItems(urls: [url], cleanup: safeShareDir.map { dir in
+                { try? FileManager.default.removeItem(at: dir) }
+            })
         } catch is CancellationError {
             // The user cancelled.
         } catch {
             if Task.isCancelled { return }
             message = GalleryAlert(title: "Can't share", message: error.localizedDescription)
         }
-    }
-
-    /// Writes a temporary copy with GPS EXIF stripped so the original photo is never modified.
-    private nonisolated static func stripGPSMetadata(from sourceURL: URL) throws -> URL {
-        guard let src = CGImageSourceCreateWithURL(sourceURL as CFURL, nil),
-              let uti = CGImageSourceGetType(src) else {
-            throw LocationStripError.failed
-        }
-        let ext = sourceURL.pathExtension.isEmpty ? "jpg" : sourceURL.pathExtension
-        let base = sourceURL.deletingPathExtension().lastPathComponent
-        let destURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("\(base)-no-location-\(UUID().uuidString.prefix(6)).\(ext)")
-        guard let dst = CGImageDestinationCreateWithURL(destURL as CFURL, uti, 1, nil) else {
-            throw LocationStripError.failed
-        }
-        let stripOptions: [CFString: Any] = [
-            kCGImagePropertyGPSDictionary: kCFNull as Any
-        ]
-        CGImageDestinationAddImageFromSource(dst, src, 0, stripOptions as CFDictionary)
-        guard CGImageDestinationFinalize(dst) else {
-            try? FileManager.default.removeItem(at: destURL)
-            throw LocationStripError.failed
-        }
-        return destURL
     }
 
     private nonisolated func report(_ progress: Double, to started: Transfer) {
@@ -562,8 +609,13 @@ struct ViewerView: View {
         transfer = started
         defer { finish(started) }
         do {
-            try await GalleryActions.saveToPhotos(item) { p in report(p, to: started) }
+            let newId = try await GalleryActions.saveToPhotos(item) { p in report(p, to: started) }
             savedIds.insert(entryId)
+            deletedDeviceIds.remove(entryId)
+            if let newId {
+                savedAssetIds[entryId] = newId
+                onPageChange(newId)
+            }
             Haptics.success()
             message = GalleryAlert(title: "Saved", message: "Saved to your photo library.")
         } catch is CancellationError {
@@ -599,13 +651,15 @@ struct ViewerView: View {
     }
 
     private func deleteCurrentFromDevice(keepCloud: Bool) async {
-        guard let entry = current, let localId = entry.asset?.localIdentifier else { return }
+        guard let entry = current, let localId = entry.asset?.localIdentifier ?? savedAssetIds[entry.id] else { return }
         let entryId = entry.id
         busy = true
         defer { busy = false }
         do {
             try await AppEnvironment.shared.photos.deleteAssets([localId])
             deletedDeviceIds.insert(entryId)
+            savedIds.remove(entryId)
+            savedAssetIds.removeValue(forKey: entryId)
             Haptics.success()
             if !keepCloud { close() }
         } catch let error as NSError where error.domain == PHPhotosErrorDomain && error.code == PHPhotosError.userCancelled.rawValue {
@@ -638,10 +692,12 @@ struct ViewerView: View {
         busy = true
         defer { busy = false }
         do {
-            if let asset = entry.asset, !deletedDeviceIds.contains(entryId) {
-                try await AppEnvironment.shared.photos.deleteAssets([asset.localIdentifier])
+            if let localId = entry.asset?.localIdentifier ?? savedAssetIds[entryId], !deletedDeviceIds.contains(entryId) {
+                try await AppEnvironment.shared.photos.deleteAssets([localId])
                 // Record immediately so a subsequent cloud failure never leaves the UI offering "Keep on iPhone".
                 deletedDeviceIds.insert(entryId)
+                savedIds.remove(entryId)
+                savedAssetIds.removeValue(forKey: entryId)
             }
             if let item = entry.item, item.status == .backedUp, !deletedCloudIds.contains(entryId) {
                 try await GalleryActions.deleteFromCloud([item])
@@ -1005,10 +1061,14 @@ struct ViewerPage: View {
                 // The screen copy shows at once; the Live Photo itself needs the original still and its video.
                 if item.hasScreenCopy, let first = try? await env.media.shownFirst(for: item, priority: 32), first.isScreenCopy,
                    let image = await Self.decode(first.url, maxPixel: max(target.width, target.height)) {
+                    IOSViewerImageCache.shared.store(image, for: entry.id)
                     content = .image(image)
                 }
                 let url = try await env.media.displayed(for: item, priority: 32)
-                if let image = await Self.decode(url, maxPixel: max(target.width, target.height)) { content = .image(image) }
+                if let image = await Self.decode(url, maxPixel: max(target.width, target.height)) {
+                    IOSViewerImageCache.shared.store(image, for: entry.id)
+                    content = .image(image)
+                }
                 if let video = try? await env.media.original(for: item, role: .pairedVideo, priority: 32),
                    let live = await Self.livePhoto(urls: [url, video]) {
                     zoomed = false
@@ -1018,14 +1078,11 @@ struct ViewerPage: View {
                     content = .unavailable("This file format can't be previewed. Use Share to open it in another app.", thumb)
                 }
             case .photo:
-                // Progressive: thumbnail → screen copy or screen-size decode → full detail of the original when zooming.
-                let opened = Date(), cached = env.media.hasDisplayed(item) || env.media.hasCachedScreenCopy(item)
-                let first = try await env.media.shownFirst(for: item, priority: 32)
-                if let image = await Self.decode(first.url, maxPixel: max(target.width, target.height)) {
-                    IOSViewerImageCache.shared.store(image, for: entry.id)
-                    content = .image(image)
-                    CloudMediaService.logPhotoTiming(item, opened: opened, wasCached: cached, screenCopy: first.isScreenCopy)
-                    if !first.isScreenCopy { env.engine.healScreenCopyIfNeeded(for: item, source: first.url) }
+                // Progressive: thumbnail → RAM-direct decode (Drive <= 8 MiB) or screen copy/file → full detail on zoom.
+                if let loaded = try await env.media.loadPhotoForViewer(item, maxPixel: max(target.width, target.height), priority: 32) {
+                    IOSViewerImageCache.shared.store(loaded.image, for: entry.id)
+                    content = .image(loaded.image)
+                    if !loaded.isScreenCopy, let url = loaded.url { env.engine.healScreenCopyIfNeeded(for: item, source: url) }
                 } else {
                     content = .unavailable("This file format can't be previewed. Use Share to open it in another app.", thumb)
                 }
@@ -1427,6 +1484,10 @@ struct LivePhotoView: UIViewRepresentable {
 
 struct InfoSheet: View {
     let entry: GalleryEntry
+    var badgeOverride: BackupBadge? = nil
+    @State private var showEditMetadata = false
+
+    private var displayBadge: BackupBadge { badgeOverride ?? entry.badge }
 
     private var coordinate: CLLocationCoordinate2D? {
         if let loc = entry.asset?.location { return loc.coordinate }
@@ -1452,14 +1513,14 @@ struct InfoSheet: View {
                 }
                 Section("Backup") {
                     HStack(alignment: .top, spacing: 12) {
-                        BadgeView(badge: entry.badge)
+                        BadgeView(badge: displayBadge)
                             .scaleEffect(1.2)
                             .frame(width: 26, height: 26)
                             .padding(.top, 2)
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(entry.badge.label)
+                            Text(displayBadge.label)
                                 .font(.subheadline.weight(.semibold))
-                            Text(entry.badge.explanation)
+                            Text(displayBadge.explanation)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -1494,6 +1555,16 @@ struct InfoSheet: View {
             }
             .navigationTitle("Info")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if PlusStore.offered && PlusReleaseFlags.metadataEditor && !LockedFolderStore.shared.hidesFromTimeline(entry) {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Edit") { showEditMetadata = true }
+                    }
+                }
+            }
+            .sheet(isPresented: $showEditMetadata) {
+                EditMetadataSheet(entry: entry)
+            }
         }
     }
 

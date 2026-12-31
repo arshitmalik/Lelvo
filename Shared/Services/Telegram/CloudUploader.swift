@@ -210,7 +210,26 @@ final class CloudUploader: @unchecked Sendable {
                                              fileUniqueId: stored.contentId ?? "", size: stored.size,
                                              provider: stored.ref.provider, objectId: stored.ref.id))
             try checkpoint(done, layout.partCount, resumePoint)
-            try? FileManager.default.removeItem(at: partURL)
+            // When an active second copy is attached, hand off this already-confirmed encrypted `.cgfe` part
+            // so Step 2 uploads it directly without re-downloading from the primary cloud.
+            // 1-cloud users skip this completely (`isSecondCopyPipelineEnabledSnapshot == false`).
+            var stagedForMirror = false
+            if encrypted && MultiCopyService.shouldStageRoleForHandoff(resource.role) {
+                let limits = LocalMirrorHandoff.adaptiveLimits(in: staging)
+                stagedForMirror = LocalMirrorHandoff.stage(
+                    from: partURL,
+                    itemId: itemId,
+                    role: resource.role,
+                    partIndex: index,
+                    expectedSize: partSize,
+                    in: staging,
+                    maxTotalBytes: limits.maxTotalBytes,
+                    maxSinglePartBytes: limits.maxSinglePartBytes
+                )
+            }
+            if !stagedForMirror {
+                try? FileManager.default.removeItem(at: partURL)
+            }
             if keepsParts { KeptPart.remove(keptKey, in: staging) }
             progress(Int64(index + 1) * layout.partSize, streamSize)
         }

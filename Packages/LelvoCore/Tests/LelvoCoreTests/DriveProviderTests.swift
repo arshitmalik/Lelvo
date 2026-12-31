@@ -321,7 +321,7 @@ import Testing
         let header = rig.server.files.values.first { $0.appProperties[DriveFormat.Tag.kind] == DriveFormat.Tag.header }!.id
         rig.server.edit(header) { $0.name = "renamed.txt" }
 
-        #expect(try await DriveProvider.libraries(rig.client) == [DriveProvider.Library(folderId: lib.folderId, libraryId: lib.libraryId, title: "Our photos")])
+        #expect(try await DriveProvider.libraries(rig.client) == [DriveProvider.Library(folderId: lib.folderId, libraryId: lib.libraryId, title: "Our photos", createdTime: lib.createdTime, modifiedTime: lib.modifiedTime)])
         #expect(try await p.title() == "Our photos")
         #expect(try await p.readHeader()?.lines == ["#cloudgallery-library cg:2;e2e:1"])
         let after = try await p.put(try Self.outgoing(Data([9, 9]))) { _ in }
@@ -337,6 +337,28 @@ import Testing
         // A new library goes into the renamed "Lelvo" folder, found by its tag.
         let second = try await DriveProvider.createLibrary(rig.client, title: "Work", staging: staging)
         #expect(rig.server.files[second.folderId]?.parents == [root])
+    }
+
+    @Test func librariesWithHeaderCopyReportsValidEncryptedInlineHeader() async throws {
+        let rig = Rig()
+        let staging = FileManager.default.temporaryDirectory
+        let lib = try await DriveProvider.createLibrary(rig.client, title: "FastList", staging: staging)
+        // Before writeHeader, the folder has no inline header copy yet.
+        let before = try await DriveProvider.librariesWithHeaderCopy(rig.client)
+        #expect(before.count == 1)
+        #expect(before.first?.library == lib)
+        #expect(before.first?.hasValidEncryptedHeader == false)
+
+        // After writeHeader with a real encrypted header, discovery validates it in a single request.
+        let (header, _, _) = try LibraryHeader.newLibrary(passphrase: "correct horse battery staple")
+        let lines = header.messageText.split(whereSeparator: \.isNewline).map(String.init)
+        let p = DriveProvider(client: rig.client, folderId: lib.folderId, sessions: rig.sessions, hadItems: { true }, forgetSignIn: {})
+        try await p.writeHeader(lines, staging: staging)
+
+        let after = try await DriveProvider.librariesWithHeaderCopy(rig.client)
+        #expect(after.count == 1)
+        #expect(after.first?.library == lib)
+        #expect(after.first?.hasValidEncryptedHeader == true)
     }
 
     @Test func libraryInTrashIsNeverWrittenOrReadAsEmpty() async throws {
@@ -811,5 +833,37 @@ final class KillAfter: DriveTransport, @unchecked Sendable {
         WholeFileServer.status = 206
         let r = try await transport().receive(URLRequest(url: URL(string: "https://fake.test/f")!), keeping: 5_000..<6_200)
         #expect(r.status == 206 && r.body.count == 1_200)
+    }
+
+    @Test func driveReadForwardsHTTPPriorityToTransport() async throws {
+        #expect(DriveProvider.taskPriority(for: 32) > DriveProvider.taskPriority(for: 20))
+        #expect(DriveProvider.taskPriority(for: 20) > DriveProvider.taskPriority(for: 16))
+        #expect(DriveProvider.taskPriority(for: 16) > DriveProvider.taskPriority(for: 8))
+
+        final class PriorityProbe: DriveTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private var seen: [Float] = []
+            var priorities: [Float] { lock.withLock { seen } }
+            func send(_ request: URLRequest, body: Data?) async throws -> DriveHTTPResponse {
+                DriveHTTPResponse(status: 200, body: Data())
+            }
+            func receive(_ request: URLRequest, keeping range: Range<Int64>) async throws -> DriveHTTPResponse {
+                DriveHTTPResponse(status: 206, body: Data(repeating: 9, count: Int(range.count)))
+            }
+            func receive(_ request: URLRequest, keeping range: Range<Int64>, priority: Float) async throws -> DriveHTTPResponse {
+                lock.withLock { seen.append(priority) }
+                return DriveHTTPResponse(status: 206, body: Data(repeating: 9, count: Int(range.count)))
+            }
+        }
+        final class StaticToken: DriveTokenSource, @unchecked Sendable {
+            func accessToken(forceRefresh: Bool) async throws -> String { "tok" }
+        }
+        let probe = PriorityProbe()
+        let client = DriveClient(transport: probe, tokens: StaticToken())
+        let provider = DriveProvider(client: client, folderId: "folder-1", sessions: InMemoryDriveUploadSessions(),
+                                     hadItems: { false }, forgetSignIn: {})
+        _ = try await provider.read(ObjectRef(provider: .drive, id: "file-1"), range: 0..<16, priority: 32)
+        _ = try await provider.read(ObjectRef(provider: .drive, id: "file-1"), range: 0..<16, priority: 8)
+        #expect(probe.priorities == [0.95, 0.20])
     }
 }

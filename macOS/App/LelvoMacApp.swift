@@ -14,6 +14,7 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
             let before = AppMemory.footprintMB()
             AppEnvironment.shared.media.trimMemory()
             ThumbnailPipeline.shared.clearMemory()
+            SemanticSearchService.shared.trimMemory()
             let after = AppMemory.footprintMB()
             AppLog.shared.warn("Memory pressure: footprint \(before) -> \(after) MB, thermal \(AppMemory.thermalStateName())")
         }
@@ -32,6 +33,8 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        LockedFolderStore.shared.noteBecameActive()
+        if PlusStore.offered { PlusStore.shared.refreshEntitlement() }
         // Switching back to Lelvo from another app doesn't always change SwiftUI's scenePhase on macOS:
         // trigger the throttled delta catch-up and resume Drive foreground polling here too.
         guard AppModel.shared.onboardingComplete else { return }
@@ -43,6 +46,7 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidResignActive(_ notification: Notification) {
+        LockedFolderStore.shared.noteEnteredBackground()
         TrashSync.shared.stopForegroundPolling()
     }
 
@@ -158,6 +162,7 @@ struct LelvoMacApp: App {
         case .background:
             TrashSync.shared.stopForegroundPolling()
             LockedFolderStore.shared.noteEnteredBackground()
+            SemanticSearchService.shared.stopIndexing()
             Task.detached(priority: .userInitiated) { await TrashSync.shared.send(); await MetaSync.shared.send() }
             env.originalsCache.flush()
             env.thumbnailCache.flush()
