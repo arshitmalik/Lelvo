@@ -1,0 +1,23 @@
+name: Collage lab
+on:
+  push:
+    branches: [collage-lab]
+permissions:
+  contents: read
+jobs:
+  draw:
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: sw_vers -productVersion; swift --version
+      - name: Draw
+        run: |
+          cp Shared/Services/Create/*.swift Lab/Sources/Lab/
+          cd Lab; swift build -c release 2>&1 | grep -E "error|warning: .*Create|Compiling Lab|Build" | tail -40
+          .build/release/Lab
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: collages
+          path: Lab/out
