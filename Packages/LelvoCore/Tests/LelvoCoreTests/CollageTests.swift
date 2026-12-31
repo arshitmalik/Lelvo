@@ -92,7 +92,7 @@ final class CollageTests: XCTestCase {
         for shape in Collage.Shape.allCases {
             let photos = corners.enumerated().map { photo($0.offset, aspect: $0.offset % 2 == 0 ? 0.75 : 1.333, focus: $0.element, face: 0.2) }
             for (piece, corner) in zip(Collage.tiles(photos, canvas: shape.canvas, variant: 0), corners) {
-                XCTAssertTrue(piece.crop.insetBy(dx: -0.001, dy: -0.001).contains(corner), "\(shape): a face is cut")
+                XCTAssertTrue(piece.crop.insetBy(dx: -0.001, dy: -0.001).contains(corner), "\(shape): a face is cut: \(piece.crop) \(corner) \(piece.frame)")
             }
         }
     }

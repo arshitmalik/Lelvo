@@ -60,7 +60,7 @@ extension Collage {
     }
 
     /// The best arrangements, best first. A few hundred are tried; the ones that differ and come close to the best stay.
-    static func arrangements(_ photos: [Photo], in area: CGRect, tries: Int = 500, keep: Int = 12) -> [[CGRect]] {
+    static func arrangements(_ photos: [Photo], in area: CGRect, tries: Int = 1200, keep: Int = 12) -> [[CGRect]] {
         guard photos.count > 1 else { return [[area]] }
         var dice = CollageDice(photos.count)
         var found: [String: (cost: Double, frames: [CGRect])] = [:]
@@ -94,7 +94,7 @@ extension Collage {
             if let focus = photo.focus, focus.width * focus.height > 0 {
                 let kept = shown.intersection(focus)
                 let part = kept.isNull ? 0 : kept.width * kept.height / (focus.width * focus.height)
-                total += 3 * (1 - part)
+                if part < 0.999 { total += 1 + 3 * (1 - part) }
             }
             let share = frame.width * frame.height / (area.width * area.height) * n
             total += 1.5 * max(0, 0.5 - share)
@@ -103,7 +103,7 @@ extension Collage {
         }
         let sizes = frames.map { $0.width * $0.height }
         if let big = sizes.indices.max(by: { sizes[$0] < sizes[$1] }), let top = photos.map(value).max(), value(photos[big]) < top {
-            total += 0.3
+            total += 1
         }
         // One photo should lead when there are enough of them.
         if frames.count >= 4, let most = sizes.max(), let least = sizes.min(), most < least * 1.4 { total += 0.3 }
@@ -151,11 +151,20 @@ extension Collage {
             let cell = cells[i], aspect = photos[i].aspect
             // A little bigger than its place, so the prints touch.
             let grow = photos.count == 1 ? 0.92 : 1.06
-            let width = min(cell.width, cell.height * aspect) * grow, height = width / aspect
-            let lean = dice.between(1.5, 5) * (i % 2 == variant % 2 ? 1 : -1)
+            let angle = dice.between(1.5, 5) * (i % 2 == variant % 2 ? 1 : -1) * .pi / 180
+            var width = min(cell.width, cell.height * aspect) * grow, height = width / aspect
+            // The room it takes when turned, with its border: all of it stays on the collage.
+            let c = abs(cos(angle)), s = abs(sin(angle)), border = 1.09
+            var turned = CGSize(width: (width * c + height * s) * border, height: (width * s + height * c) * border)
+            let fit = min(1, canvas.width / turned.width, canvas.height / turned.height)
+            width *= fit
+            height *= fit
+            turned = CGSize(width: turned.width * fit, height: turned.height * fit)
             let x = cell.midX + dice.between(-0.03, 0.03) * cell.width, y = cell.midY + dice.between(-0.03, 0.03) * cell.height
-            return Piece(id: photos[i].id, style: .prints, frame: CGRect(x: x - width / 2, y: y - height / 2, width: width, height: height),
-                         crop: CGRect(x: 0, y: 0, width: 1, height: 1), angle: lean * .pi / 180)
+            let middle = CGPoint(x: min(max(x, turned.width / 2), canvas.width - turned.width / 2),
+                                 y: min(max(y, turned.height / 2), canvas.height - turned.height / 2))
+            return Piece(id: photos[i].id, style: .prints, frame: CGRect(x: middle.x - width / 2, y: middle.y - height / 2, width: width, height: height),
+                         crop: CGRect(x: 0, y: 0, width: 1, height: 1), angle: angle)
         }
         return pieces.enumerated().sorted { a, b in
             let sizes = (a.element.frame.width * a.element.frame.height, b.element.frame.width * b.element.frame.height)
