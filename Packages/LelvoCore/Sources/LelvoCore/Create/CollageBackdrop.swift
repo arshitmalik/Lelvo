@@ -230,10 +230,10 @@ extension Collage {
             var best = (distance: -1.0, point: CGPoint.zero)
             for _ in 0..<10 {
                 let p = CGPoint(x: dice.unit() * canvas.width, y: dice.unit() * canvas.height)
-                let d = out.map { ($0.centre.x - p.x) * ($0.centre.x - p.x) + ($0.centre.y - p.y) * ($0.centre.y - p.y) }.min() ?? .infinity
+                let d: Double = out.map { hypot($0.centre.x - p.x, $0.centre.y - p.y) }.min() ?? .infinity
                 if d > best.distance { best = (d, p) }
             }
-            guard best.distance >= spacing * spacing * 0.3 else { continue }
+            guard best.distance >= spacing * 0.55 else { continue }
             out.append(Mark(centre: best.point, size: dice.between(0.7, 1.35), angle: dice.between(0, 2 * .pi), ink: dice.below(2), form: dice.below(3)))
         }
         return out
