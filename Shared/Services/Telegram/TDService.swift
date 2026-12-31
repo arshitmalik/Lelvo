@@ -797,6 +797,12 @@ final class TDService: @unchecked Sendable {
         appLog("Account self-destruct set to \(days) days")
     }
 
+    /// What to suggest about the account's two-step password; nil when it is set up or Telegram didn't answer.
+    func accountAdvice() async -> TelegramAccountAdvice? {
+        guard let state = try? await requireClient().getPasswordState() else { return nil }
+        return TelegramAccountAdvice.advice(hasPassword: state.hasPassword, hasRecoveryEmail: state.hasRecoveryEmailAddress)
+    }
+
     func me() async throws -> User {
         do { return try await requireClient().getMe() } catch { throw error.asTD }
     }

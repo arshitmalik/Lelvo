@@ -16,6 +16,7 @@ struct SettingsView: View {
     @State private var accountName = "…"
     @State private var libraryName = LibraryService.titleDefault
     @State private var accountTtl: Int?
+    @State private var accountAdvice: TelegramAccountAdvice?
     @State private var usage: CloudMediaService.CacheUsage?
     @State private var alert: GalleryAlert?
     @State private var busy = false
@@ -67,6 +68,7 @@ struct SettingsView: View {
                             }
                             .padding(.vertical, 4)
                         }
+                        if let accountAdvice { TelegramAccountAdviceRow(advice: accountAdvice) }
                     }
                 }
 
@@ -278,7 +280,10 @@ struct SettingsView: View {
                 }
                 libraryName = await env.library.title()
                 // Telegram deletes inactive accounts; Drive doesn't, so there's nothing to warn about there.
-                if env.usesTelegram { accountTtl = await env.td.accountTtlDays() }
+                if env.usesTelegram {
+                    accountTtl = await env.td.accountTtlDays()
+                    accountAdvice = await env.td.accountAdvice()
+                }
             }
             .sheet(isPresented: $showHowBackupWorks) {
                 HowBackupWorksSheet()

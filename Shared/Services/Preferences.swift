@@ -58,6 +58,8 @@ enum Prefs {
         static let communityNoteShown = "communityNoteShown"
         /// The one-time 3-step "How backup works" visual guide was seen or skipped by a new user.
         static let howBackupWorksShown = "howBackupWorksShown"
+        /// Suggestions about the Telegram account the user closed (`TelegramAccountAdvice`).
+        static let accountAdviceClosed = "accountAdviceClosed"
         static let secondCopyBookmark = "secondCopyBookmark"
         static let secondCopyVolume = "secondCopyVolume"
         /// Debug-only Plus unlock (also used from the paywall Toggle in DEBUG builds).

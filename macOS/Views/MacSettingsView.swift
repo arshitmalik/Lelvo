@@ -375,6 +375,7 @@ private struct MacGeneralSettings: View {
     @State private var accountName = "…"
     @State private var libraryName = LibraryService.titleDefault
     @State private var accountTtl: Int?
+    @State private var accountAdvice: TelegramAccountAdvice?
     @State private var confirmReset = false
     @State private var confirmSwitch = false
     @State private var deleting = false
@@ -455,6 +456,7 @@ private struct MacGeneralSettings: View {
                             }
                         }
                     }
+                    if let accountAdvice { TelegramAccountAdviceRow(advice: accountAdvice) }
                 }
             }
             Section {
@@ -570,7 +572,10 @@ private struct MacGeneralSettings: View {
                 accountName = (try? await env.storage?.account().displayName).flatMap { $0.isEmpty ? nil : $0 } ?? "Not connected"
             }
             libraryName = await env.library.title()
-            if env.usesTelegram { accountTtl = await env.td.accountTtlDays() }
+            if env.usesTelegram {
+                accountTtl = await env.td.accountTtlDays()
+                accountAdvice = await env.td.accountAdvice()
+            }
         }
         .alert("Sign out of Lelvo?", isPresented: $confirmReset) {
             Button("Cancel", role: .cancel) {}
