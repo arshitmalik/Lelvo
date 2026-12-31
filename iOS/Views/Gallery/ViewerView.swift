@@ -789,6 +789,8 @@ struct ViewerPage: View {
     @State private var reopenedAfterFailure = false
     /// The side last double-tapped to skip (-1 back, 1 forward), shown for a moment.
     @State private var skipShown: (side: Int, id: UUID)?
+    /// A finger rests on the playing video.
+    @State private var slowed = false
     /// Delayed 350 ms so fast/cached photos never flash an indicator (Apple Photos pattern).
     @State private var showLoadingIndicator = false
     /// Tracks an in-flight local video load so swiping back and forth cancels any earlier load instead of leaking a second AVPlayer.
@@ -832,7 +834,7 @@ struct ViewerPage: View {
                     .onTapGesture(perform: onToggleChrome)
             case .video(let player):
                 PlayerView(player: player, zoomed: $zoomed, onReadyForDisplay: { videoReady = true; trace?.firstFrame() },
-                           onSkip: { side in showSkip(side) }, onSingleTap: onToggleChrome)
+                           onSkip: { side in showSkip(side) }, smooths: entry.asset != nil, onSlow: { slowed = $0 }, onSingleTap: onToggleChrome)
                     .overlay {
                         if !videoReady {
                             ZStack {
@@ -847,6 +849,20 @@ struct ViewerPage: View {
                         }
                     }
                     .overlay { if let session { VideoSwitchingOverlay(session: session) } }
+                    .overlay(alignment: .top) {
+                        if slowed {
+                            Label("Slow motion", systemImage: "slowmo")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(.black.opacity(0.55), in: Capsule())
+                                .padding(.top, 120)
+                                .transition(.opacity)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .animation(.easeOut(duration: 0.15), value: slowed)
                     .overlay { if let skipShown { SkipFeedback(side: skipShown.side).id(skipShown.id).allowsHitTesting(false) } }
                     .overlay(alignment: .bottom) {
                         // Keep VideoControls mounted when chrome hides so PlaybackState holds the screen awake and
@@ -1581,6 +1597,9 @@ struct PlayerView: UIViewRepresentable {
     var onReadyForDisplay: () -> Void = {}
     /// A double-tap near the left or right edge skips back or forward (`VideoNavigation.skip`); the middle zooms.
     var onSkip: (Int) -> Void = { _ in }
+    /// Touch and hold: slow motion until the finger lifts, with new frames in between when `smooths` (`SlowMotionHold`).
+    var smooths = false
+    var onSlow: (Bool) -> Void = { _ in }
     var onSingleTap: () -> Void = {}
 
     final class LayerView: UIView {
@@ -1594,6 +1613,9 @@ struct PlayerView: UIViewRepresentable {
         var zoomed: Binding<Bool>
         weak var player: AVPlayer?
         var onSkip: (Int) -> Void = { _ in }
+        var smooths = false
+        var onSlow: (Bool) -> Void = { _ in }
+        let slowMotion = SlowMotionHold()
         var onSingleTap: () -> Void = {}
         init(zoomed: Binding<Bool>, onSingleTap: @escaping () -> Void) {
             self.zoomed = zoomed
@@ -1601,6 +1623,23 @@ struct PlayerView: UIViewRepresentable {
         }
 
         @objc func singleTapped(_ g: UITapGestureRecognizer) { onSingleTap() }
+
+        @objc func held(_ g: UILongPressGestureRecognizer) {
+            switch g.state {
+            case .began:
+                guard let player, let layerView, slowMotion.begin(player, in: layerView, smooths: smooths) else { return }
+                Haptics.press()
+                onSlow(true)
+            case .ended, .cancelled, .failed: endSlowMotion()
+            default: break
+            }
+        }
+
+        func endSlowMotion() {
+            guard slowMotion.isHolding else { return }
+            slowMotion.end()
+            onSlow(false)
+        }
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? { layerView }
 
@@ -1671,6 +1710,11 @@ struct PlayerView: UIViewRepresentable {
         let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.singleTapped(_:)))
         singleTap.require(toFail: doubleTap)
         scroll.addGestureRecognizer(singleTap)
+        let hold = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.held(_:)))
+        hold.minimumPressDuration = 0.35
+        scroll.addGestureRecognizer(hold)
+        context.coordinator.smooths = smooths
+        context.coordinator.onSlow = onSlow
 
         player.allowsExternalPlayback = true
         let ready = onReadyForDisplay
@@ -1713,12 +1757,17 @@ struct PlayerView: UIViewRepresentable {
         context.coordinator.zoomed = zoomed
         context.coordinator.player = player
         context.coordinator.onSkip = onSkip
+        context.coordinator.smooths = smooths
+        context.coordinator.onSlow = onSlow
         context.coordinator.onSingleTap = onSingleTap
         if let layer = context.coordinator.layerView?.playerLayer, layer.player !== player {
+            context.coordinator.endSlowMotion()
             layer.player?.pause()
             layer.player = player
         }
     }
+
+    static func dismantleUIView(_ scroll: UIScrollView, coordinator: Coordinator) { coordinator.endSlowMotion() }
 }
 
 /// Hidden system AirPlay picker, opened from the ⋯ menu.

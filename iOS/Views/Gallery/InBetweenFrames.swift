@@ -3,8 +3,8 @@ import LelvoCore
 import VideoToolbox
 import Vision
 
-/// Makes the frames between two frames of a video, on this iPhone.
-protocol FrameMaker: AnyObject {
+/// Makes the frames between two frames of a video, on this iPhone. One task at a time uses it.
+protocol FrameMaker: AnyObject, Sendable {
     /// The size and pixel format its frames must have.
     var width: Int { get }
     var height: Int { get }
@@ -50,7 +50,7 @@ private func buffer(from pool: CVPixelBufferPool, like source: CVPixelBuffer) th
 #if !targetEnvironment(simulator)
 /// Apple's low-latency frame interpolation: made for live video, so it keeps up with a slowed-down one.
 @available(iOS 26.0, macOS 26.0, *)
-private final class SystemFrameMaker: FrameMaker {
+private final class SystemFrameMaker: FrameMaker, @unchecked Sendable {
     let width: Int
     let height: Int
     let format: OSType
@@ -102,7 +102,7 @@ private final class SystemFrameMaker: FrameMaker {
 
 /// Finds where every point moved with Vision and draws the frames in between from that (`InBetween`), for iPhones that
 /// can't use Apple's.
-private final class FlowFrameMaker: FrameMaker {
+private final class FlowFrameMaker: FrameMaker, @unchecked Sendable {
     let width: Int
     let height: Int
     let format = kCVPixelFormatType_32BGRA

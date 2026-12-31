@@ -336,6 +336,8 @@ Use the biggest real library you have, or a seeded one (see Automation). Polishe
 | 4.12 | Video play / pause          | Starts without black forever                      | ☑ sim | ☐   | ☐   | Auto | Auto 11-17: testVideoControls (sim; device check still Shahil) |
 | 4.13 | Scrub + frame strip         | Seek lands near target                            | ☑ sim demo | ☐   | ☐   | Claude | Slider seek to 60% (PhotosButtons testVideoControls 11-18) |
 | 4.14 | Mute / speed / ±10 s        | Controls work; mute sticks as designed            | ☑ sim | ☐   | ☐   | Auto | Auto 11-17: testVideoControls (sim; device check still Shahil) |
+| 4.14b | Slow motion while holding   | Playing video on this iPhone: hold → quarter speed, silent, smooth; let go → normal speed and sound. Portrait, landscape, HDR, 60 fps, zoomed in, iPhone turned | ☐   | —   | —   |        |       |
+| 4.14c | Slow motion, cloud video    | Slows down with the video's own frames; nothing happens while paused or on AirPlay | ☐   | —   | —   |        |       |
 | 4.15 | Quality pill / fast version | Switch if present; stall fallback                 | ☑ sim demo | ☐   | ☐   | Claude | Original / Fast menu switches (VideoQuality 11-18) |
 | 4.16 | Resume playback position    | Leave mid-video (>2 min) → reopen near same time  | ☑ sim | ☐   | ☐   | Claude | 10-min cloud video left at 5:35, reopened at 5:42 (RealAccountVideoResumeTests) |
 | 4.17 | Sound off on close          | No audio after leaving viewer                     | ☑ sim demo | ☐   | ☐   | Claude | Cloud video sound stops on close (VideoClose 11-18) |

@@ -41,6 +41,7 @@ and nowhere else.
   Collections, Memories, albums, favorites, a map and on-device search.
 - **Fast from the cloud.** Videos get a small 1080p copy made on your device, so they start in under a second. Switch
   to the 4K original at any time. Saving or sharing always gives you the original file.
+- **Smooth slow motion.** Touch and hold a playing video on iPhone or iPad. The frames in between are made on your device.
 - **Automatic backup.** New photos back up in the background on iPhone, Mac and Android.
 - **Restore by signing in.** On a new phone, sign in and your library comes back: dates, places, albums, favorites and
   Live Photos.
