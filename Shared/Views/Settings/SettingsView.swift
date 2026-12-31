@@ -160,6 +160,15 @@ struct SettingsView: View {
                     }
                 }
 
+                // Before the first sign-in too: where Telegram is blocked, that is when a proxy is needed.
+                if !app.onboardingComplete || env.usesTelegram {
+                    Section {
+                        NavigationLink { TelegramProxyView() } label: {
+                            ToolLabel("Telegram proxy", symbol: "network", tint: .gray)
+                        }
+                    }
+                }
+
                 Section("Photos & Data") {
                     NavigationLink { MemoriesSettingsView() } label: {
                         ToolLabel("Memories", symbol: "photo.on.rectangle.angled", tint: .secondary)

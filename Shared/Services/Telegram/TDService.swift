@@ -797,6 +797,50 @@ final class TDService: @unchecked Sendable {
         appLog("Account self-destruct set to \(days) days")
     }
 
+    // MARK: - Proxy
+
+    /// Name of the proxy Telegram uses now, or nil. TDLib keeps the proxy with its own data.
+    func proxyInUse() async -> String? {
+        await waitForSignInReady()
+        guard let proxy = try? await requireClient().getProxies().proxies.first(where: \.isEnabled)?.proxy else { return nil }
+        switch proxy.type {
+        case .proxyTypeMtproto: return "\(proxy.server) (MTProto)"
+        case .proxyTypeSocks5: return "\(proxy.server) (SOCKS5)"
+        case .proxyTypeHttp: return "\(proxy.server) (HTTP)"
+        }
+    }
+
+    /// Checks that Telegram answers through the proxy, then uses it instead of any earlier one. When it doesn't
+    /// answer, nothing changes.
+    func useProxy(_ link: TelegramProxyLink) async throws {
+        await waitForSignInReady()
+        let type: ProxyType = switch link.kind {
+        case .mtproto(let secret): .proxyTypeMtproto(ProxyTypeMtproto(secret: secret))
+        case .socks5(let username, let password): .proxyTypeSocks5(ProxyTypeSocks5(password: password, username: username))
+        }
+        let proxy = Proxy(port: link.port, server: link.server, type: type)
+        do {
+            let client = try requireClient()
+            _ = try await client.pingProxy(proxy: proxy)
+            let added = try await client.addProxy(comment: "", enable: true, proxy: proxy)
+            for old in try await client.getProxies().proxies where old.id != added.id {
+                _ = try? await client.removeProxy(proxyId: old.id)
+            }
+            appLog("Telegram proxy: using a \(link.kindName) proxy")
+        } catch {
+            let error = error.asTD
+            AppLog.shared.warn("Telegram proxy: the \(link.kindName) proxy didn't answer")
+            throw error
+        }
+    }
+
+    func stopUsingProxy() async {
+        guard let client = try? requireClient() else { return }
+        _ = try? await client.disableProxy()
+        for old in (try? await client.getProxies().proxies) ?? [] { _ = try? await client.removeProxy(proxyId: old.id) }
+        appLog("Telegram proxy: off")
+    }
+
     func me() async throws -> User {
         do { return try await requireClient().getMe() } catch { throw error.asTD }
     }

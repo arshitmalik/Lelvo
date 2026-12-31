@@ -249,6 +249,11 @@ Lelvo stays signed in; if you sign in again later, use the new number.
 Telegram sends login codes to your other signed-in Telegram apps first, so keep at least one other device signed in
 (Telegram Desktop or a Mac, for example), and set up two-step verification with a recovery email in Telegram.
 
+**Telegram is blocked on my network or in my country.**
+If a proxy is allowed where you are, open **Settings → Telegram proxy** and paste a proxy link from a Telegram app
+(`tg://proxy…`, `tg://socks…` or `t.me/proxy…`). Lelvo uses it only after Telegram answered through it. You can set it
+before you sign in. The proxy's owner sees your internet address, not your photos.
+
 **Telegram is down or slow.**
 Backups wait and continue later; nothing is lost. Items already on your phone stay viewable.
 

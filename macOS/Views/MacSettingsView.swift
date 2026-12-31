@@ -383,6 +383,7 @@ private struct MacGeneralSettings: View {
     @ObservedObject private var plus = PlusStore.shared
     @ObservedObject private var s3 = S3ConnectionService.shared
     @ObservedObject private var webdav = WebDAVConnectionService.shared
+    @State private var showProxy = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openWindow) private var openWindow
     @State private var error: String?
@@ -456,6 +457,9 @@ private struct MacGeneralSettings: View {
                         }
                     }
                 }
+            }
+            if !app.onboardingComplete || env.usesTelegram {
+                Section { Button("Telegram proxy…") { showProxy = true } }
             }
             Section {
                 // Does nothing without storage, so it comes with it, as on iPhone and Android.
@@ -583,6 +587,13 @@ private struct MacGeneralSettings: View {
             Button("Sign Out and Choose", role: .destructive) { leave(chooseStorage: true) }
         } message: {
             Text("\(StorageWords.current.YourLibrary) stays as it is. Next, choose where to back up.")
+        }
+        .sheet(isPresented: $showProxy) {
+            NavigationStack {
+                TelegramProxyView()
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showProxy = false } } }
+            }
+            .macSheetSize(width: 460, height: 380)
         }
         .sheet(isPresented: $deleting) {
             DeleteLibraryView { chooseStorage in
