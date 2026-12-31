@@ -1,0 +1,33 @@
+name: Slow motion lab
+on:
+  push:
+    branches: [slow-lab]
+permissions:
+  contents: write
+jobs:
+  draw:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v5
+        with:
+          path: Lab/.build
+          key: slow-lab-${{ matrix.os }}-${{ github.sha }}
+          restore-keys: slow-lab-${{ matrix.os }}-
+      - run: sw_vers -productVersion; swift --version
+      - name: Draw
+        run: |
+          sed 's/^private final class/final class/' iOS/Views/Gallery/InBetweenFrames.swift > Lab/Sources/Lab/InBetweenFrames.swift
+          cd Lab; swift build -c release 2>&1 | grep -E "error|warning: .*Create|Compiling Lab|Build" | tail -60 | cut -c1-300
+          .build/release/Lab
+      - name: Keep the pictures in this fork
+        if: ${{ !cancelled() }}
+        run: |
+          cd Lab/out; git init -q -b slow-lab-out-${{ matrix.os }}; git add -A
+          git -c user.name=arshitmalik -c user.email=251551253+arshitmalik@users.noreply.github.com commit -qm "Test frames"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" slow-lab-out-${{ matrix.os }}
