@@ -269,3 +269,50 @@ public enum ShareCheck {
         return Set(heights.indices.filter { heights[$0] < tallest * 0.45 })
     }
 }
+
+extension ShareCheck {
+    /// A place in the photo to cover: four corners, 0…1 from the photo's top left corner, in order around it. Text on a
+    /// tilted card gives a tilted place.
+    public struct Spot: Equatable, Sendable, Identifiable {
+        public let id: Int
+        public let kind: Kind
+        public let corners: [CGPoint]
+
+        public init(id: Int, kind: Kind, corners: [CGPoint]) {
+            self.id = id
+            self.kind = kind
+            self.corners = corners
+        }
+
+        public init(id: Int, kind: Kind, box: CGRect) {
+            self.init(id: id, kind: kind, corners: [CGPoint(x: box.minX, y: box.minY), CGPoint(x: box.maxX, y: box.minY),
+                                                    CGPoint(x: box.maxX, y: box.maxY), CGPoint(x: box.minX, y: box.maxY)])
+        }
+
+        public var box: CGRect {
+            let x = corners.map(\.x), y = corners.map(\.y)
+            guard let left = x.min(), let right = x.max(), let top = y.min(), let bottom = y.max() else { return .zero }
+            return CGRect(x: left, y: top, width: right - left, height: bottom - top)
+        }
+    }
+
+    /// The corners in pixels, moved outwards so that nothing shows at the edge: text by a third of its height (letters
+    /// reach below the line, and Vision's boxes are tight), a face by enough for hair, ears and chin.
+    public static func cover(_ spot: Spot, in size: CGSize) -> [CGPoint] {
+        let points = spot.corners.map { CGPoint(x: $0.x * size.width, y: $0.y * size.height) }
+        guard points.count == 4 else { return points }
+        let middle = CGPoint(x: points.map(\.x).reduce(0, +) / 4, y: points.map(\.y).reduce(0, +) / 4)
+        let across = CGVector(dx: points[1].x - points[0].x, dy: points[1].y - points[0].y)
+        let down = CGVector(dx: points[3].x - points[0].x, dy: points[3].y - points[0].y)
+        let width = max(hypot(across.dx, across.dy), 0.001), height = max(hypot(down.dx, down.dy), 0.001)
+        let isFace = spot.kind == .face || spot.kind == .bystander
+        let sides = isFace ? 1.35 : (width + 0.7 * height) / width
+        let ends = isFace ? 1.6 : 1.6
+        // Vision's face starts at the eyebrows: more is added above than below.
+        let lift = isFace ? -0.12 : 0
+        return [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map { x, y in
+            let u = x * sides, v = y * ends + lift
+            return CGPoint(x: middle.x + across.dx * u + down.dx * v, y: middle.y + across.dy * u + down.dy * v)
+        }
+    }
+}
