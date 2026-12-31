@@ -198,6 +198,19 @@ final class CollectionsButtonsTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["No Recently Deleted Items"].waitForExistence(timeout: 10))
     }
 
+    func testHiddenIsAbsentUntilTurnedOnAndStartsLocked() {
+        XCTAssertFalse(app.buttons["Hidden"].exists, "Hidden isn't offered unasked")
+        app.terminate()
+        app.launchArguments += ["-showHiddenAlbum", "YES"]
+        app.launch()
+        app.buttons["Collections"].firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["Collections"].waitForExistence(timeout: 20))
+        open("Hidden")
+        XCTAssertTrue(app.navigationBars["Hidden"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.scrollViews["hiddenGrid"].exists, "Nothing shows before unlocking")
+        screenshot("hidden-locked")
+    }
+
     // MARK: Top bar
 
     func testSettingsOpensFromCollections() {

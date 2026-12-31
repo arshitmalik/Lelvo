@@ -19,6 +19,8 @@ enum Prefs {
         static let quietHoursStartHour = "quietHoursStartHour"
         static let quietHoursEndHour = "quietHoursEndHour"
         static let includeHidden = "includeHidden"
+        /// Show the Hidden album in Collections and the Mac sidebar. Off by default: Lelvo never shows hidden photos unasked.
+        static let showHiddenAlbum = "showHiddenAlbum"
         static let albumMode = "albumMode"
         static let albumIds = "albumIds"
         static let encryptionEnabled = "encryptionEnabled"

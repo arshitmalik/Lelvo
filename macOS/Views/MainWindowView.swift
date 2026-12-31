@@ -8,7 +8,7 @@ enum SidebarItem: Hashable {
     case notBackedUp, cloudOnly
     case smart(String)
     case album(id: String, title: String)
-    case backup, recentlyDeleted, locked
+    case backup, recentlyDeleted, locked, hidden
     case search, map, memories, people
 
     var title: String {
@@ -23,6 +23,7 @@ enum SidebarItem: Hashable {
         case .backup: return "Backup"
         case .recentlyDeleted: return "Recently Deleted"
         case .locked: return "Locked"
+        case .hidden: return "Hidden"
         case .search: return "Search"
         case .map: return "Map"
         case .memories: return "Memories"
@@ -51,6 +52,7 @@ enum SidebarItem: Hashable {
         case .backup: return "arrow.triangle.2.circlepath.icloud"
         case .recentlyDeleted: return "trash"
         case .locked: return "lock.fill"
+        case .hidden: return "eye.slash"
         case .search: return "magnifyingglass"
         case .map: return "map"
         case .memories: return "photo.on.rectangle.angled"
@@ -131,7 +133,7 @@ final class MacLibraryIndex: ObservableObject {
 
     func filter(for item: SidebarItem) -> GalleryFilter? {
         switch item {
-        case .library, .backup, .recentlyDeleted, .search, .map, .memories, .people: return nil
+        case .library, .backup, .recentlyDeleted, .hidden, .search, .map, .memories, .people: return nil
         case .locked: return .locked
         case .favorites: return .favorites
         case .videos: return .videos
@@ -349,6 +351,8 @@ struct MainWindowView: View {
             .toastHost()
         case .recentlyDeleted:
             NavigationStack { RecentlyDeletedView() }
+        case .hidden:
+            NavigationStack { HiddenAlbumView() }
         case .locked:
             NavigationStack {
                 LockedFolderGate {
@@ -391,6 +395,7 @@ struct MacSidebar: View {
     @ObservedObject private var plus = PlusStore.shared
     @AppStorage(Prefs.Key.hideLockedFolderEntry) private var hideLockedFolderEntry = false
     @State private var albumsExpanded = true
+    @AppStorage(Prefs.Key.showHiddenAlbum) private var showHiddenAlbum = false
     @State private var typesExpanded = true
 
     var body: some View {
@@ -410,6 +415,7 @@ struct MacSidebar: View {
                 row(.cloudOnly)
                 row(.backup)
                 if PlusStore.offered && model.onboardingComplete && !hideLockedFolderEntry { row(.locked) }
+                if showHiddenAlbum { row(.hidden) }
                 row(.recentlyDeleted)
             }
             if !index.smartTypes.isEmpty {

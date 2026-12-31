@@ -1662,6 +1662,7 @@ struct BackupOptionsView: View {
 /// Choices few people change, kept off the main Backup options screen.
 struct MoreBackupOptionsView: View {
     @AppStorage(Prefs.Key.includeHidden) private var includeHidden = false
+    @AppStorage(Prefs.Key.showHiddenAlbum) private var showHiddenAlbum = false
     @AppStorage(Prefs.Key.dateFromEnabled) private var dateFromEnabled = false
     @AppStorage(Prefs.Key.dateFrom) private var dateFrom: Double = Date().addingTimeInterval(-365 * 86400).timeIntervalSince1970
     @State private var streamingCopies = Prefs.streamingCopies
@@ -1685,7 +1686,15 @@ struct MoreBackupOptionsView: View {
                                displayedComponents: .date)
                 }
             } header: { Text("What to back up") } footer: {
-                Text("Hidden photos are never shown in Lelvo. If you save them back to Photos, they stay hidden.")
+                Text("If you save hidden photos back to Photos, they stay hidden.")
+            }
+
+            Section {
+                Toggle("Show the Hidden album", isOn: $showHiddenAlbum)
+            } footer: {
+                Text(showHiddenAlbum
+                     ? "Hidden photos that are backed up show in Hidden, after \(BiometricGate.biometryTitle), and nowhere else in Lelvo."
+                     : "Hidden photos are never shown in Lelvo.")
             }
 
             Section {

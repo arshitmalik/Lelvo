@@ -366,6 +366,7 @@ Use the biggest real library you have, or a seeded one (see Automation). Polishe
 | 5.15 | Map with places               | Pins/clusters; tap → items                       | ☑ sim | ☐   | ☐   | Auto | Auto 11-17: testMapOpensAndAPinOpensItsPhotos (sim; device check still Shahil) |
 | 5.16 | Map light + dark              | Readable both                                    | ☑ sim demo | ☐   | ☐   | Claude | Dark map: place names, pins and counts readable (screenshot 11-19) |
 | 5.17 | Item without GPS              | Does not fake a place                            | ☑ sim | ☐   | ☐   | Claude | D16-nogps has no location stored (5 other items do); map and info show a place only from real coordinates |
+| 5.19 | Hidden album                  | Off by default; Face ID each time; locks on leaving, covered in the app switcher; view only; an unhidden photo leaves it | ☐   | n/a | ☐   |        |       |
 
 ---
 

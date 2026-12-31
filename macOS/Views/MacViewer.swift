@@ -147,7 +147,7 @@ struct MacViewer: View {
         .onKeyPress(.escape) { close(); return .handled }
         // ⌘C copies the photo itself (downloaded first when it's only in the cloud), to paste into any app.
         .onCopyCommand {
-            if let current, !LockedFolderStore.shared.hidesFromTimeline(current) {
+            if let current, !current.isHiddenBackup, !LockedFolderStore.shared.hidesFromTimeline(current) {
                 Task { await MacActions.copy([current], toast: ToastCenter.shared) }
             }
             return []

@@ -287,7 +287,7 @@ struct ViewerView: View {
 
     private func isLockedEntry(_ entry: GalleryEntry?) -> Bool {
         guard let entry else { return false }
-        return entry.item?.locked == true || LockedFolderStore.shared.hidesFromTimeline(entry)
+        return entry.item?.locked == true || entry.isHiddenBackup || LockedFolderStore.shared.hidesFromTimeline(entry)
     }
 
     private func effectiveBadge(for entry: GalleryEntry) -> BackupBadge {
@@ -1361,7 +1361,7 @@ struct ZoomableImageView: UIViewRepresentable {
 
         /// The file is made only when another app takes the drop (a cloud photo downloads then), not when the drag starts.
         func dragInteraction(_ interaction: UIDragInteraction, itemsForBeginning session: UIDragSession) -> [UIDragItem] {
-            guard let entry, entry.item?.locked != true, !LockedFolderStore.shared.hidesFromTimeline(entry) else { return [] }
+            guard let entry, entry.item?.locked != true, !entry.isHiddenBackup, !LockedFolderStore.shared.hidesFromTimeline(entry) else { return [] }
             // Only the latest drag's file is kept; the one before was dropped already.
             HandOffFiles.shared.replace(.drag, with: [])
             let name = Self.filename(for: entry)

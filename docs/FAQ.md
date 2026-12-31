@@ -317,6 +317,12 @@ Install, sign in with the same Telegram account, and choose your library. Lelvo 
 rebuilds everything: dates, places, albums, favourites and Live Photo pairs. Photos still on the phone are matched to
 their backups, so they aren't uploaded again.
 
+**Can I see the photos I hid in Photos?**
+They're backed up only if you turn on **Hidden photos** in Backup → Backup options → More options, and Lelvo never
+shows them unasked. To look at them, turn on **Show the Hidden album** there. Hidden then appears in Collections and in
+the Mac sidebar, and opens only after Face ID, Touch ID or your passcode. It's for looking only; hide and unhide photos
+in Photos.
+
 **Several devices, one library?**
 Yes. Sign in on each; they all back up into, and show, the same library.
 

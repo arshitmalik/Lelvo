@@ -348,6 +348,7 @@ struct AlbumsView: View {
     @State private var playing: MemoriesModel.Card?
     @State private var showingAll: MemoriesModel.Card?
     @State private var reorderingAlbums = false
+    @AppStorage(Prefs.Key.showHiddenAlbum) private var showHiddenAlbum = false
     @Environment(\.dynamicTypeSize) private var typeSize
     /// Each section shows this many first; Show More or See All opens the rest.
     private static let shown = 4
@@ -416,6 +417,10 @@ struct AlbumsView: View {
                             }
                             if app.onboardingComplete {
                                 if showLocked || content.notInAlbum != nil || content.documents != nil { Divider().padding(.leading, 52) }
+                                if showHiddenAlbum {
+                                    linkRow("Hidden", symbol: "eye.slash") { HiddenAlbumView() }
+                                    Divider().padding(.leading, 52)
+                                }
                                 linkRow("Largest files", symbol: "internaldrive") { LargestFilesView() }
                                 Divider().padding(.leading, 52)
                                 linkRow("Recently Deleted", symbol: "trash", count: content.trashed) { RecentlyDeletedView() }
