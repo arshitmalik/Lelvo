@@ -16,22 +16,22 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - id: read
-        run: echo "branches=$(grep -v '^#' .github/build-check.txt | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
+        run: echo "branches=$(grep -v '^#' .github/build-check.txt | jq -R 'split(" ")|{branch:.[0],runner:.[1]}' | jq -sc .)" >> "$GITHUB_OUTPUT"
 
   check:
     needs: list
-    name: ${{ matrix.branch }}
+    name: ${{ matrix.item.branch }} (${{ matrix.item.runner }})
     strategy:
       fail-fast: false
       max-parallel: 5
       matrix:
-        branch: ${{ fromJSON(needs.list.outputs.branches) }}
-    runs-on: macos-latest
+        item: ${{ fromJSON(needs.list.outputs.branches) }}
+    runs-on: ${{ matrix.item.runner }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ matrix.branch }}
+          ref: ${{ matrix.item.branch }}
       - uses: ./.github/actions/setup
         with:
           cache-scope: check
