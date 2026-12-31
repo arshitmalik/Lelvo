@@ -146,6 +146,22 @@ final class PhotosButtonsTests: XCTestCase {
         XCTAssertTrue(shareSheet.waitForExistence(timeout: 20), "Share opens the share sheet for the selection")
     }
 
+    func testSelectionShareAsJPEG() {
+        openDemoLibrary()
+        app.buttons["Select"].tap()
+        grid.cells.element(boundBy: 1).tap()
+        grid.cells.element(boundBy: 2).tap()
+        app.buttons["More"].tap()
+        let asJPEG = app.buttons["Share as JPEG"]
+        XCTAssertTrue(asJPEG.waitForExistence(timeout: 5), "Share as JPEG is in the ••• menu")
+        asJPEG.tap()
+        let small = app.buttons["Small (1024 px)"]
+        XCTAssertTrue(small.waitForExistence(timeout: 5), "It offers the sizes")
+        screenshot("share-as-jpeg-sizes")
+        small.tap()
+        XCTAssertTrue(shareSheet.waitForExistence(timeout: 20), "A size opens the share sheet")
+    }
+
     func testSelectionBarSaveAnswers() {
         openDemoLibrary()
         app.buttons["Select"].tap()

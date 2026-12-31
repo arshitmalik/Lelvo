@@ -137,7 +137,7 @@ final class MacButtonsTests: XCTestCase {
         open("Library")
         XCTAssertTrue(tiles.firstMatch.waitForExistence(timeout: 30))
         tiles.firstMatch.rightClick()
-        for title in ["Open", "Get Info", "Share…", "Export to Folder…", "Export Unmodified Original…", "Delete…"] {
+        for title in ["Open", "Get Info", "Share…", "Export to Folder…", "Export Unmodified Original…", "Export as JPEG…", "Delete…"] {
             XCTAssertTrue(app.menuItems[title].firstMatch.waitForExistence(timeout: 5), "\(title) is in the menu")
         }
         shot("context-menu")

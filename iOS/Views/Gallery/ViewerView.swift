@@ -237,6 +237,9 @@ struct ViewerView: View {
                             Button("Share without location & info", systemImage: "location.slash") {
                                 transferTask = Task { await shareCurrent(stripLocation: true) }
                             }
+                            ShareAsJPEGMenu { size in
+                                transferTask = Task { await shareCurrent(jpeg: size) }
+                            }
                         }
                         if PlusStore.offered && PlusReleaseFlags.encryptedSharing,
                            StorageCapabilities.forKind(AppEnvironment.shared.library.location?.kind ?? .telegram).supportsPublicShareLinks
@@ -498,7 +501,7 @@ struct ViewerView: View {
         }
     }
 
-    private func shareCurrent(original: Bool = false, stripLocation: Bool = false) async {
+    private func shareCurrent(original: Bool = false, stripLocation: Bool = false, jpeg: JPEGCopySize? = nil) async {
         guard let current else { return }
         if stripLocation && current.isVideo {
             message = GalleryAlert(title: "Can't share without location", message: LocationStripError.unsupportedVideo.localizedDescription)
@@ -529,6 +532,7 @@ struct ViewerView: View {
                 }.value
                 safeShareDir = url.deletingLastPathComponent()
             }
+            if let jpeg { url = try await GalleryActions.asJPEG(url, of: current, size: jpeg) }
             try Task.checkCancellation()
             share = ShareItems(urls: [url], cleanup: safeShareDir.map { dir in
                 { try? FileManager.default.removeItem(at: dir) }

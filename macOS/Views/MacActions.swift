@@ -16,7 +16,7 @@ enum MacActions {
     }
 
     /// Lets the user pick a folder (Desktop by default).
-    static func chooseFolder(message: String) -> URL? {
+    static func chooseFolder(message: String, accessory: NSView? = nil) -> URL? {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -25,6 +25,10 @@ enum MacActions {
         panel.prompt = "Export"
         panel.message = message
         panel.directoryURL = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+        if let accessory {
+            panel.accessoryView = accessory
+            panel.isAccessoryViewDisclosed = true
+        }
         return panel.runModal() == .OK ? panel.url : nil
     }
 
@@ -33,7 +37,7 @@ enum MacActions {
     /// `needsRoom`: stops when the Mac gets low on space (temporary copies only; Export and Download fill the folder
     /// the user chose).
     static func prepareFiles(_ entries: [GalleryEntry], toast: ToastCenter, verb: String, originals: Bool = false,
-                             needsRoom: Bool = false) async -> [URL] {
+                             needsRoom: Bool = false, jpeg: JPEGCopySize? = nil) async -> [URL] {
         var urls: [URL] = []
         var failures = 0
         let count = max(entries.count, 1)
@@ -49,9 +53,11 @@ enum MacActions {
             }
             toast.progress("\(verb) \(i + 1) of \(entries.count)…", fraction: Double(i) / Double(count))
             do {
-                urls.append(try await GalleryActions.shareableFile(for: entry, original: originals) { p in
+                var url = try await GalleryActions.shareableFile(for: entry, original: originals) { p in
                     Task { @MainActor in toast.update(fraction: (Double(i) + p) / Double(count)) }
-                })
+                }
+                if let jpeg { url = try await GalleryActions.asJPEG(url, of: entry, size: jpeg) }
+                urls.append(url)
             } catch {
                 if Task.isCancelled { return discard() }
                 failures += 1
@@ -120,8 +126,27 @@ enum MacActions {
     /// `originals`: the untouched originals instead of what Photos shows, like "Export Unmodified Original" in Photos.
     static func export(_ entries: [GalleryEntry], toast: ToastCenter, originals: Bool = false) async {
         guard !entries.isEmpty, let folder = chooseFolder(message: "Choose where to export \(entries.count) item\(entries.count == 1 ? "" : "s").") else { return }
+        await export(entries, to: folder, toast: toast, originals: originals)
+    }
+
+    /// Exports photos as JPEG, at the size picked in the same dialog. Videos go along as they are.
+    static func exportAsJPEG(_ entries: [GalleryEntry], toast: ToastCenter) async {
+        let sizes = JPEGCopySize.allCases
+        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+        popup.addItems(withTitles: sizes.map(\.title))
+        popup.setAccessibilityLabel("Size")
+        let row = NSStackView(views: [NSTextField(labelWithString: "Size:"), popup])
+        row.edgeInsets = NSEdgeInsets(top: 10, left: 16, bottom: 10, right: 16)
+        guard !entries.isEmpty,
+              let folder = chooseFolder(message: "Choose where to export \(entries.count) item\(entries.count == 1 ? "" : "s") as JPEG.",
+                                        accessory: row) else { return }
+        await export(entries, to: folder, toast: toast, jpeg: sizes[max(0, popup.indexOfSelectedItem)])
+    }
+
+    private static func export(_ entries: [GalleryEntry], to folder: URL, toast: ToastCenter, originals: Bool = false,
+                               jpeg: JPEGCopySize? = nil) async {
         var files: [URL] = []
-        await toast.runStoppable { files = await prepareFiles(entries, toast: toast, verb: "Exporting", originals: originals) }
+        await toast.runStoppable { files = await prepareFiles(entries, toast: toast, verb: "Exporting", originals: originals, jpeg: jpeg) }
         let placed = place(files, in: folder)
         if !placed.isEmpty {
             toast.show(.success, "Exported \(placed.count) item\(placed.count == 1 ? "" : "s")", detail: folder.path)

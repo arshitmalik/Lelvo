@@ -498,6 +498,9 @@ struct MacGalleryView: View {
                         }
                         Button("Export…", systemImage: "square.and.arrow.down.on.square") { Task { await MacActions.export(targets, toast: toast) } }
                         Button("Export Unmodified Original…", systemImage: "doc.on.doc") { Task { await MacActions.export(targets, toast: toast, originals: true) } }
+                        if targets.contains(where: { !$0.isVideo }) {
+                            Button("Export as JPEG…", systemImage: "photo") { Task { await MacActions.exportAsJPEG(targets, toast: toast) } }
+                        }
                         Divider()
                         deleteButtons(actions)
                     } label: { Label("More", systemImage: "ellipsis.circle") }
@@ -573,6 +576,11 @@ struct MacGalleryView: View {
         items.append(GridMenuItem(title: "Export Unmodified Original…", symbol: "doc.on.doc") {
             Task { await MacActions.export(group, toast: toast, originals: true) }
         })
+        if group.contains(where: { !$0.isVideo }) {
+            items.append(GridMenuItem(title: "Export as JPEG…", symbol: "photo") {
+                Task { await MacActions.exportAsJPEG(group, toast: toast) }
+            })
+        }
         if !actions.downloadable.isEmpty {
             items.append(GridMenuItem(title: "Save to Photos", symbol: "photo.badge.plus") {
                 Task { await MacActions.saveToPhotos(actions.downloadable, toast: toast) }

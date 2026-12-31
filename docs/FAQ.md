@@ -317,6 +317,11 @@ Install, sign in with the same Telegram account, and choose your library. Lelvo 
 rebuilds everything: dates, places, albums, favourites and Live Photo pairs. Photos still on the phone are matched to
 their backups, so they aren't uploaded again.
 
+**How do I send photos to an app or computer that can't open HEIC or RAW?**
+On iPhone, select the photos and use **••• → Share as JPEG**. On the Mac, right-click them and choose **Export as
+JPEG…**. Pick the full size, or a smaller one for email and websites. The date and place stay in the file. Your photos
+and their backups don't change, and videos go along as they are.
+
 **Several devices, one library?**
 Yes. Sign in on each; they all back up into, and show, the same library.
 

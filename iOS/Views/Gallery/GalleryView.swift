@@ -710,6 +710,10 @@ struct GalleryView: View {
                     } label: {
                         Label("Share Without Location", systemImage: "location.slash")
                     }
+                    ShareAsJPEGMenu { size in
+                        busyTask?.cancel()
+                        busyTask = Task { await shareSelection(chosen, jpeg: size) }
+                    }
                 }
                 if let album = removableAlbum, !chosen.isEmpty {
                     if chosen.count == 1, let pick = chosen.first {
@@ -875,7 +879,7 @@ struct GalleryView: View {
         }
     }
 
-    private func shareSelection(_ entries: [GalleryEntry], stripLocation: Bool = false) async {
+    private func shareSelection(_ entries: [GalleryEntry], stripLocation: Bool = false, jpeg: JPEGCopySize? = nil) async {
         busyMessage = stripLocation ? "Removing location (1 of \(entries.count))…" : "Preparing 1 of \(entries.count)…"
         defer { busyMessage = nil; busyTask = nil }
         var urls: [URL] = []
@@ -895,6 +899,7 @@ struct GalleryView: View {
                         try Self.stripGPS(from: url)
                     }.value
                 }
+                if let jpeg { url = try await GalleryActions.asJPEG(url, of: entry, size: jpeg) }
                 urls.append(url)
             }
             catch is CancellationError { return }
@@ -910,7 +915,7 @@ struct GalleryView: View {
             if skipped > 0 {
                 parts.append(stripLocation
                              ? "\(skipped) photo(s) couldn't have location removed."
-                             : "\(skipped) item(s) couldn't be downloaded. Check your connection and try again.")
+                             : "\(skipped) item(s) couldn't be \(jpeg == nil ? "downloaded" : "prepared"). Check your connection and try again.")
             }
             alert = GalleryAlert(title: urls.isEmpty ? "Nothing was shared" : "Some items weren't shared",
                                  message: parts.joined(separator: " "))

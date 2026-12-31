@@ -28,6 +28,14 @@ enum GalleryActions {
         return try env.media.shareableCopy(of: cached, filename: CloudMediaService.displayedFilename(item))
     }
 
+    /// The JPEG of a file from `shareableFile`, off the main thread. Videos, GIFs and full-size JPEGs come back as they are.
+    static func asJPEG(_ file: URL, of entry: GalleryEntry, size: JPEGCopySize) async throws -> URL {
+        let isVideo = entry.isVideo
+        return try await Task.detached(priority: .userInitiated) {
+            try JPEGCopyEncoder.replace(file, isVideo: isVideo, size: size)
+        }.value
+    }
+
     /// Distinguishes Photos refusing a file from network/storage/permission failures during bulk restore.
     enum SaveToPhotosError: LocalizedError {
         case photosRejected(Error)

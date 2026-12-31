@@ -315,6 +315,7 @@ Use the biggest real library you have, or a seeded one (see Automation). Polishe
 | 3.21 | Large library scroll          | 1k+ items; no crash; usable FPS                      | ☑ sim 40k | ☐   | ☐   | Claude | 40k seed: scrolls, no crash (P.2); smoothness on device R1 |
 | 3.22 | Empty library                 | New account empty state is clear                     | ☐   | ☐   | ☐   |        |       |
 | 3.23 | Pull / re-scan                | Re-scan does not wipe correct items                  | ☑ sim | ☐   | ☐   | Auto | Auto 11-17: testRescanAnswers (sim; device check still Shahil) |
+| 3.24 | Share / export as JPEG        | HEIC, RAW, edited & cloud-only photos open as JPEG; date and place kept; video unchanged | ☐   | ☐   | ☐   |        |       |
 
 ---
 
