@@ -10,7 +10,6 @@ enum ShareCheckEye {
     private static let vehicles: Set<String> = ["vehicle", "automobile", "car", "bus", "truck", "van", "motorcycle", "motorhome", "convertible", "suv", "sportscar"]
 
     static func look(at image: CGImage) -> [ShareCheck.Spot] {
-        let faces = VNDetectFaceRectanglesRequest()
         let codes = VNDetectBarcodesRequest()
         let things = VNClassifyImageRequest()
         let text = VNRecognizeTextRequest()
@@ -21,14 +20,16 @@ enum ShareCheckEye {
         text.minimumTextHeight = 0
         let handler = VNImageRequestHandler(cgImage: image)
         // One by one: a request that fails must not lose what the others found.
-        for request in [faces, codes, things, text] as [VNRequest] { try? handler.perform([request]) }
+        for request in [codes, things, text] as [VNRequest] { try? handler.perform([request]) }
 
         var spots: [ShareCheck.Spot] = []
         func add(_ kind: ShareCheck.Kind, _ corners: [CGPoint]) { spots.append(ShareCheck.Spot(id: spots.count, kind: kind, corners: corners)) }
 
-        let people = (faces.results ?? []).filter { $0.confidence >= 0.4 }
-        let background = ShareCheck.background(heights: people.map { Double($0.boundingBox.height) })
-        for (index, face) in people.enumerated() { add(background.contains(index) ? .bystander : .face, corners(face.boundingBox)) }
+        let people = faces(in: image)
+        let background = ShareCheck.background(heights: people.map { Double($0.height) })
+        for (index, face) in people.enumerated() {
+            spots.append(ShareCheck.Spot(id: spots.count, kind: background.contains(index) ? .bystander : .face, box: face))
+        }
 
         for code in codes.results ?? [] { add(.code, corners(code)) }
 
@@ -48,12 +49,24 @@ enum ShareCheckEye {
         return spots
     }
 
-    private static func fromTop(_ box: CGRect) -> CGRect { CGRect(x: box.minX, y: 1 - box.maxY, width: box.width, height: box.height) }
-
-    private static func corners(_ box: CGRect) -> [CGPoint] {
-        let top = fromTop(box)
-        return [CGPoint(x: top.minX, y: top.minY), CGPoint(x: top.maxX, y: top.minY), CGPoint(x: top.maxX, y: top.maxY), CGPoint(x: top.minX, y: top.maxY)]
+    /// 0…1 from the top left corner. Vision looks at a small copy of the picture, where a face in the crowd is a few pixels:
+    /// so also in four overlapping parts, each larger.
+    private static func faces(in image: CGImage) -> [CGRect] {
+        func find(_ part: CGRect) -> [CGRect] {
+            let w = CGFloat(image.width), h = CGFloat(image.height)
+            guard let crop = image.cropping(to: CGRect(x: part.minX * w, y: part.minY * h, width: part.width * w, height: part.height * h).integral) else { return [] }
+            let request = VNDetectFaceRectanglesRequest()
+            try? VNImageRequestHandler(cgImage: crop).perform([request])
+            return (request.results ?? []).filter { $0.confidence >= 0.4 }.map { fromTop($0.boundingBox) }.map {
+                CGRect(x: part.minX + $0.minX * part.width, y: part.minY + $0.minY * part.height, width: $0.width * part.width, height: $0.height * part.height)
+            }
+        }
+        var boxes = find(CGRect(x: 0, y: 0, width: 1, height: 1))
+        for x in [0, 0.42] { for y in [0, 0.42] { boxes += find(CGRect(x: x, y: y, width: 0.58, height: 0.58)) } }
+        return ShareCheck.distinct(boxes)
     }
+
+    private static func fromTop(_ box: CGRect) -> CGRect { CGRect(x: box.minX, y: 1 - box.maxY, width: box.width, height: box.height) }
 
     private static func corners(_ shape: VNRectangleObservation) -> [CGPoint] {
         [shape.topLeft, shape.topRight, shape.bottomRight, shape.bottomLeft].map { CGPoint(x: $0.x, y: 1 - $0.y) }
@@ -117,11 +130,31 @@ enum ShareCheckEye {
         tiny.interpolationQuality = .high
         tiny.draw(part, in: CGRect(x: 0, y: 0, width: 3, height: 3))
         guard let pixels = tiny.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        var colours = [[Double]](repeating: [0, 0, 0], count: 9)
         for i in 0..<9 {
             let shift = Int.random(in: -10...10)
-            for c in 0..<3 { pixels[i * 4 + c] = UInt8(clamping: Int(pixels[i * 4 + c]) + shift + Int.random(in: -4...4)) }
+            for c in 0..<3 { colours[i][c] = Double(Int(pixels[i * 4 + c]) + shift + Int.random(in: -4...4)) }
         }
-        return tiny.makeImage()
+        // Drawn larger with soft steps between the nine, so it looks like frosted glass and not like a mosaic.
+        let side = 64
+        guard let soft = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4, space: space,
+                                   bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue), let out = soft.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        func step(_ i: Int) -> (cell: Int, part: Double) {
+            let at = Double(i) / Double(side - 1) * 2, cell = min(1, Int(at)), t = at - Double(cell)
+            return (cell, t * t * (3 - 2 * t))
+        }
+        for y in 0..<side {
+            let row = step(y)
+            for x in 0..<side {
+                let column = step(x), i = row.cell * 3 + column.cell
+                for c in 0..<3 {
+                    let top = colours[i][c] * (1 - column.part) + colours[i + 1][c] * column.part
+                    let bottom = colours[i + 3][c] * (1 - column.part) + colours[i + 4][c] * column.part
+                    out[(y * side + x) * 4 + c] = UInt8(clamping: Int(top * (1 - row.part) + bottom * row.part))
+                }
+            }
+        }
+        return soft.makeImage()
     }
 
     private static func oval(_ p: [CGPoint]) -> CGPath {

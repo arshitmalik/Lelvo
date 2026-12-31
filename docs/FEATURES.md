@@ -39,6 +39,8 @@ and nowhere else.
   stores files it can't open.
 - **One timeline.** Photos on your device and in your Telegram library together, by day, month or year, with
   Collections, Memories, albums, favorites, a map and on-device search.
+- **Check before sharing.** Lelvo finds card and ID numbers, phone numbers, addresses, number plates and faces in a photo,
+  on your device, and covers them in the copy you share.
 - **Fast from the cloud.** Videos get a small 1080p copy made on your device, so they start in under a second. Switch
   to the 4K original at any time. Saving or sharing always gives you the original file.
 - **Automatic backup.** New photos back up in the background on iPhone, Mac and Android.
