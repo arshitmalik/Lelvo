@@ -35,6 +35,8 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache-scope: check
+      - name: Versions
+        run: sw_vers -productVersion; xcodebuild -version; git log -1 --format='%H %s'
       - name: Core tests
         id: core
         working-directory: Packages/LelvoCore
