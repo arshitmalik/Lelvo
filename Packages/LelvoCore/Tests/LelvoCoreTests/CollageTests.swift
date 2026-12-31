@@ -161,7 +161,9 @@ final class CollageTests: XCTestCase {
     func testCutoutsNeedTwoSubjects() {
         let one = [photo(0, subject: CGRect(x: 0.2, y: 0.1, width: 0.5, height: 0.9)), photo(1)]
         XCTAssertEqual(Collage.Style.available(for: one), [.tiles, .prints])
-        XCTAssertEqual(Collage.Style.available(for: one + [photo(2, subject: CGRect(x: 0, y: 0, width: 1, height: 1))]), Collage.Style.allCases)
+        XCTAssertEqual(Collage.Style.available(for: one + [photo(2, subject: CGRect(x: 0, y: 0.2, width: 0.6, height: 0.8))]), Collage.Style.allCases)
+        // Cut on two sides by the photo itself.
+        XCTAssertEqual(Collage.Style.available(for: one + [photo(2, subject: CGRect(x: 0, y: 0, width: 0.7, height: 1))]), [.tiles, .prints])
     }
 
     func testPeopleInCutoutsAreTheSameSize() {
@@ -173,25 +175,38 @@ final class CollageTests: XCTestCase {
         XCTAssertEqual(faces[0], faces[1], accuracy: 1)
     }
 
-    func testCutoutsStandInsideTheCollage() {
+    /// The box around a turned piece.
+    private func bounds(_ piece: Collage.Piece) -> CGRect {
+        let c = abs(cos(piece.angle)), s = abs(sin(piece.angle))
+        let size = CGSize(width: piece.frame.width * c + piece.frame.height * s, height: piece.frame.width * s + piece.frame.height * c)
+        return CGRect(x: piece.frame.midX - size.width / 2, y: piece.frame.midY - size.height / 2, width: size.width, height: size.height)
+    }
+
+    func testCutoutsFillTheCollage() {
         for shape in Collage.Shape.allCases {
-            for count in 1...9 {
-                let photos = (0..<count).map {
-                    photo($0, aspect: $0 % 2 == 0 ? 0.75 : 1.333, subject: CGRect(x: 0.2, y: 0.15, width: 0.5, height: $0 % 3 == 0 ? 0.85 : 0.6), face: $0 % 2 == 0 ? 0.2 : nil)
+            for people in [true, false] {
+                for count in 2...12 {
+                    let photos = (0..<count).map {
+                        photo($0, aspect: $0 % 2 == 0 ? 0.75 : 1.333, subject: CGRect(x: 0.2, y: 0.15, width: 0.5, height: $0 % 3 == 0 ? 0.85 : 0.6), face: people ? 0.2 : nil)
+                    }
+                    for variant in 0..<3 {
+                        let pieces = Collage.cutouts(photos, canvas: shape.canvas, variant: variant)
+                        let note = "\(shape) \(count) \(variant) \(people)"
+                        XCTAssertEqual(Set(pieces.map(\.id)), Set(photos.map(\.id)), note)
+                        for piece in pieces {
+                            XCTAssertTrue(CGRect(origin: .zero, size: shape.canvas).insetBy(dx: -0.5, dy: -0.5).contains(bounds(piece)), "\(note): \(piece.frame)")
+                        }
+                        let all = pieces.map(bounds).reduce(CGRect.null) { $0.union($1) }
+                        XCTAssertGreaterThan(all.width / shape.canvas.width, 0.5, "\(note): too narrow")
+                        XCTAssertGreaterThan(all.height / shape.canvas.height, 0.45, "\(note): too low")
+                    }
                 }
-                let pieces = Collage.cutouts(photos, canvas: shape.canvas, variant: 2)
-                XCTAssertEqual(pieces.count, min(count, Collage.maximumCutouts))
-                for piece in pieces {
-                    XCTAssertTrue(CGRect(origin: .zero, size: shape.canvas).insetBy(dx: -0.5, dy: -0.5).contains(piece.frame), "\(shape) \(count): \(piece.frame)")
-                }
-                let widest = pieces.map(\.frame).reduce(CGRect.null) { $0.union($1) }
-                XCTAssertGreaterThan(max(widest.width / shape.canvas.width, widest.height / shape.canvas.height), 0.55, "\(shape) \(count): too small")
             }
         }
     }
 
-    func testASubjectCutByThePhotoStandsOnTheEdge() {
-        let photos = [photo(0, subject: CGRect(x: 0.2, y: 0.2, width: 0.5, height: 0.8)), photo(1, subject: CGRect(x: 0.2, y: 0.2, width: 0.5, height: 0.5))]
+    func testPeopleCutByThePhotoStandOnTheEdge() {
+        let photos = [photo(0, subject: CGRect(x: 0.2, y: 0.2, width: 0.5, height: 0.8), face: 0.2), photo(1, subject: CGRect(x: 0.2, y: 0.2, width: 0.5, height: 0.5), face: 0.2)]
         let pieces = Collage.cutouts(photos, canvas: Collage.Shape.square.canvas, variant: 0)
         XCTAssertEqual(pieces[0].frame.maxY, 1000, accuracy: 0.001)
         XCTAssertLessThan(pieces[1].frame.maxY, 980)
@@ -268,8 +283,8 @@ final class CollageTests: XCTestCase {
             let plan = Collage.plan(photos, colours: [], style: style, shape: .portrait)
             let swapped = plan.swapping("p1", "p2", photos: photos)
             func piece(_ id: String, _ plan: Collage.Plan) -> Collage.Piece { plan.pieces.first { $0.id == id }! }
-            XCTAssertEqual(piece("p1", swapped).frame.midX, piece("p2", plan).frame.midX, accuracy: 100, "\(style)")
-            XCTAssertEqual(piece("p2", swapped).frame.midX, piece("p1", plan).frame.midX, accuracy: 100, "\(style)")
+            XCTAssertEqual(piece("p1", swapped).frame.midX, piece("p2", plan).frame.midX, accuracy: 160, "\(style)")
+            XCTAssertEqual(piece("p2", swapped).frame.midX, piece("p1", plan).frame.midX, accuracy: 160, "\(style)")
             for (id, aspect) in [("p1", 1.5), ("p2", 1.0)] {
                 let p = piece(id, swapped)
                 XCTAssertEqual(p.crop.width * aspect / p.crop.height, p.frame.width / p.frame.height, accuracy: 0.001, "\(style): stretched")

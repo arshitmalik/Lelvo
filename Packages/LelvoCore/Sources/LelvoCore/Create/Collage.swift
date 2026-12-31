@@ -23,6 +23,13 @@ public enum Collage {
         /// How tall the biggest face is, as a part of the photo's height. Makes cut-out people the same size.
         public var faceHeight: Double?
 
+        /// Something to cut out that the photo's own edges don't cut on more than one side (standing on the lower edge is
+        /// fine): half a cat or two loose shoes make a poor sticker.
+        public var canBeCutOut: Bool {
+            guard let subject, subject.width > 0, subject.height > 0 else { return false }
+            return [subject.minX < 0.01, subject.maxX > 0.99, subject.minY < 0.01].filter { $0 }.count < 2
+        }
+
         public init(id: String, date: Date, aspect: Double, score: Double? = nil, isUtility: Bool = false, things: [String] = [],
                     focus: CGRect? = nil, subject: CGRect? = nil, faceHeight: Double? = nil) {
             self.id = id
@@ -80,7 +87,7 @@ public enum Collage {
 
         /// The styles these photos allow: cutouts need two that can be cut out.
         public static func available(for photos: [Photo]) -> [Style] {
-            photos.filter { $0.subject != nil }.count >= 2 ? allCases : [.tiles, .prints]
+            photos.filter(\.canBeCutOut).count >= 2 ? allCases : [.tiles, .prints]
         }
     }
 

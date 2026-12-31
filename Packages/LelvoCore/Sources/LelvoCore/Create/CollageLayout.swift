@@ -154,27 +154,27 @@ extension Collage {
             let angle = dice.between(1.5, 5) * (i % 2 == variant % 2 ? 1 : -1) * .pi / 180
             let width = min(cell.width, cell.height * aspect) * grow
             let middle = CGPoint(x: cell.midX + dice.between(-0.03, 0.03) * cell.width, y: cell.midY + dice.between(-0.03, 0.03) * cell.height)
-            return laid(photos[i], width: width, middle: middle, angle: angle, canvas: canvas)
+            return laid(photos[i], .prints, crop: whole, width: width, middle: middle, angle: angle, canvas: canvas)
         }
-        return pieces.enumerated().sorted { a, b in
-            let sizes = (a.element.frame.width * a.element.frame.height, b.element.frame.width * b.element.frame.height)
-            return sizes.0 != sizes.1 ? sizes.0 > sizes.1 : a.offset < b.offset
-        }.map(\.element)
+        return bigFirst(pieces)
     }
 
-    /// A whole photo lying at `middle`, moved or made smaller as needed: turned and with its border, all of it stays on
-    /// the collage.
-    private static func laid(_ photo: Photo, width: Double, middle: CGPoint, angle: Double, canvas: CGSize) -> Piece {
-        let height = width / photo.aspect
+    /// A print or a cutout lying at `middle`, moved or made smaller as needed: turned and with its border, all of it stays
+    /// on the collage. `aspect` is the shape of the part that shows.
+    private static func laid(_ photo: Photo, _ style: Style, crop: CGRect, width: Double, middle: CGPoint, angle: Double, canvas: CGSize) -> Piece {
+        let aspect = crop.width * photo.aspect / crop.height
+        let height = width / aspect
         let c = abs(cos(angle)), s = abs(sin(angle)), border = 1 + 2 * printBorder
         let room = CGSize(width: (width * c + height * s) * border, height: (width * s + height * c) * border)
         let fit = min(1, canvas.width / room.width, canvas.height / room.height)
         let size = CGSize(width: width * fit, height: height * fit)
         let x = min(max(middle.x, room.width * fit / 2), canvas.width - room.width * fit / 2)
         let y = min(max(middle.y, room.height * fit / 2), canvas.height - room.height * fit / 2)
-        return Piece(id: photo.id, style: .prints, frame: CGRect(x: x - size.width / 2, y: y - size.height / 2, width: size.width, height: size.height),
-                     crop: CGRect(x: 0, y: 0, width: 1, height: 1), angle: angle)
+        return Piece(id: photo.id, style: style, frame: CGRect(x: x - size.width / 2, y: y - size.height / 2, width: size.width, height: size.height),
+                     crop: crop, angle: angle)
     }
+
+    private static let whole = CGRect(x: 0, y: 0, width: 1, height: 1)
 
     /// The white border of a print, as a part of the photo's shorter side.
     public static let printBorder = 0.045
@@ -187,7 +187,10 @@ extension Collage {
         case .prints:
             // As big as the print that was there.
             let width = (place.frame.width * place.frame.height * photo.aspect).squareRoot()
-            return laid(photo, width: width, middle: CGPoint(x: place.frame.midX, y: place.frame.midY), angle: place.angle, canvas: canvas)
+            return laid(photo, .prints, crop: whole, width: width, middle: CGPoint(x: place.frame.midX, y: place.frame.midY), angle: place.angle, canvas: canvas)
+        case .cutouts where place.angle != 0 || was.angle != 0:
+            let width = (place.frame.width * place.frame.height * was.frame.width / was.frame.height).squareRoot()
+            return laid(photo, .cutouts, crop: was.crop, width: width, middle: CGPoint(x: place.frame.midX, y: place.frame.midY), angle: place.angle, canvas: canvas)
         case .cutouts:
             let size = was.frame.size
             let x = min(max(place.frame.midX, size.width / 2), max(size.width / 2, canvas.width - size.width / 2))
@@ -198,29 +201,52 @@ extension Collage {
 
     // MARK: - Cutouts
 
-    static let maximumCutouts = 7
-
-    /// Everyone together: subjects from different photos in one or two rows, as big as they fit. People are scaled by
-    /// their faces, so somebody photographed from far away stands beside a close-up at the same size.
+    /// Everybody together when they are all people, otherwise stickers. Shuffle goes through both.
     static func cutouts(_ photos: [Photo], canvas: CGSize, variant: Int) -> [Piece] {
-        var chosen = photos.filter { $0.subject != nil }
-        guard !chosen.isEmpty else { return prints(photos, canvas: canvas, variant: variant) }
-        if chosen.count > maximumCutouts {
-            let best = Set(chosen.sorted { value($0) != value($1) ? value($0) > value($1) : $0.id < $1.id }.prefix(maximumCutouts).map(\.id))
-            chosen = chosen.filter { best.contains($0.id) }
+        let chosen = photos.filter(\.canBeCutOut)
+        guard chosen.count >= 2 else { return prints(photos, canvas: canvas, variant: variant) }
+        let areAllPeople = chosen.allSatisfy { ($0.faceHeight ?? 0) > 0.02 }
+        return areAllPeople && chosen.count <= 7 && variant % 2 == 0 ? together(chosen, canvas: canvas, variant: variant)
+            : stickers(chosen, canvas: canvas, variant: variant)
+    }
+
+    /// Cutouts all over the collage, each as big as its place allows, a little turned.
+    private static func stickers(_ photos: [Photo], canvas: CGSize, variant: Int) -> [Piece] {
+        let area = CGRect(origin: .zero, size: canvas).insetBy(dx: 0.05 * canvas.width, dy: 0.05 * canvas.width)
+        let shapes = photos.map { p in
+            Photo(id: p.id, date: p.date, aspect: p.subject!.width * p.aspect / p.subject!.height, score: p.score, faceHeight: p.faceHeight)
         }
+        let good = arrangements(shapes, in: area)
+        let cells = good[((variant % good.count) + good.count) % good.count]
+        var dice = CollageDice(4000 + variant)
+        let pieces = photos.indices.map { i -> Piece in
+            let cell = cells[i]
+            let width = min(cell.width, cell.height * shapes[i].aspect) * 1.1
+            let angle = dice.between(2, 7) * (i % 2 == variant % 2 ? 1 : -1) * .pi / 180
+            return laid(photos[i], .cutouts, crop: photos[i].subject!, width: width, middle: CGPoint(x: cell.midX, y: cell.midY), angle: angle, canvas: canvas)
+        }
+        return bigFirst(pieces)
+    }
+
+    private static func bigFirst(_ pieces: [Piece]) -> [Piece] {
+        pieces.enumerated().sorted { a, b in
+            let sizes = (a.element.frame.width * a.element.frame.height, b.element.frame.width * b.element.frame.height)
+            return sizes.0 != sizes.1 ? sizes.0 > sizes.1 : a.offset < b.offset
+        }.map(\.element)
+    }
+
+    /// Like a group photo of people who were never in one: in one or two rows, as big as they fit. They are scaled by
+    /// their faces, so somebody photographed from far away stands beside a close-up at the same size.
+    private static func together(_ people: [Photo], canvas: CGSize, variant: Int) -> [Piece] {
+        var chosen = people
         var dice = CollageDice(2000 + variant)
         if variant != 0 { for i in stride(from: chosen.count - 1, to: 0, by: -1) { chosen.swapAt(i, dice.below(i + 1)) } }
 
-        // Sizes before fitting: every face as tall as the others; things without a face as tall as the average person.
-        let faces = chosen.map { p -> Double? in
-            guard let face = p.faceHeight, let subject = p.subject, face > 0.02 else { return nil }
-            return subject.height / face
-        }
-        let known = faces.compactMap { $0 }
-        let typical = known.isEmpty ? 1 : known.reduce(0, +) / Double(known.count)
-        // A close-up next to a full figure: limited, or one of them would be tiny.
-        let heights = faces.map { min(max(($0 ?? typical) / typical, 0.7), 1.35) }
+        // Sizes before fitting: every face as tall as the others. A close-up next to a full figure is limited, or one of
+        // them would be tiny.
+        let tall = chosen.map { $0.subject!.height / $0.faceHeight! }
+        let typical = tall.reduce(0, +) / Double(tall.count)
+        let heights = tall.map { min(max($0 / typical, 0.7), 1.35) }
         let shapes = chosen.map { p -> Double in p.subject!.width * p.aspect / p.subject!.height }
 
         let twoRows = chosen.count > 3 && canvas.height >= canvas.width * 0.95
