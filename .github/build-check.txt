@@ -1,6 +1,2 @@
 collage-maker macos-26-intel
-import-people-albums macos-26-intel
-play-motion-photos macos-26-intel
-telegram-proxy macos-26-intel
-import-into-an-album macos-26-intel
-google-export-reminder macos-26-intel
+photo-stickers macos-26-intel
