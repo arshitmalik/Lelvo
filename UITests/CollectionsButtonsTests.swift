@@ -136,6 +136,25 @@ final class CollectionsButtonsTests: XCTestCase {
         XCTAssertTrue(grid.cells.firstMatch.waitForExistence(timeout: 15), "A listed album opens")
     }
 
+    func testAlbumsSortByName() {
+        let all = app.buttons.matching(identifier: "See All").element(boundBy: 2)
+        reveal(all, "Albums See All")
+        all.tap()
+        let sort = app.buttons["Sort Albums"]
+        XCTAssertTrue(sort.waitForExistence(timeout: 10), "Every album can be sorted")
+        sort.tap()
+        let byName = app.buttons["Name"]
+        XCTAssertTrue(byName.waitForExistence(timeout: 5), "By name is one of the orders")
+        byName.tap()
+        XCTAssertTrue(row("Family 1").waitForExistence(timeout: 10))
+        XCTAssertTrue(row("Family 2").waitForExistence(timeout: 5))
+        let first = row("Family 1").frame, second = row("Family 2").frame
+        XCTAssertTrue(first.minY < second.minY || (first.minY == second.minY && first.minX < second.minX), "Family 1 comes before Family 2")
+        screenshot("albums-by-name")
+        sort.tap()
+        app.buttons["My Order"].tap()
+    }
+
     // MARK: Places
 
     func testMapOpensAndAPinOpensItsPhotos() {

@@ -97,12 +97,14 @@ final class CollectionsModel: ObservableObject {
                 self.recentlySavedIds = recentIds
             }
             let albumTree = self.albumTree, smartTypes = self.smartTypes, recentIds = self.recentlySavedIds
-            let savedOrder = Prefs.albumOrder
+            let sort = Prefs.albumSort
+            // An order made by dragging only counts while it's the one chosen.
+            let savedOrder = sort == .custom ? Prefs.albumOrder : []
             let savedCovers = Prefs.albumCovers
             let store = AppEnvironment.shared.store
             let computed = await Task.detached(priority: .utility) {
                 Self.compute(entries: entries, albumTree: albumTree, smartTypes: smartTypes, recentlySavedIds: recentIds,
-                             savedOrder: savedOrder, savedCovers: savedCovers, store: store)
+                             savedOrder: savedOrder, sort: sort, savedCovers: savedCovers, store: store)
             }.value
             self.revision = rev
             self.content = computed
@@ -116,6 +118,7 @@ final class CollectionsModel: ObservableObject {
         smartTypes: [(title: String, symbol: String, ids: Set<String>)],
         recentlySavedIds: [String],
         savedOrder: [String],
+        sort: AlbumSort,
         savedCovers: [String: String],
         store: LibraryStore
     ) -> AlbumsView.Content {
@@ -143,7 +146,7 @@ final class CollectionsModel: ObservableObject {
         }
         let documents = Set(((try? store.photoFacts()) ?? [:]).filter(\.value.utility).keys)
 
-        var albumCounts = Array(repeating: 0, count: all.count)
+        var albumFacts = Array(repeating: AlbumSort.Facts(), count: all.count)
         var albumCovers = Array<GalleryEntry?>(repeating: nil, count: all.count)
         var customAlbumCovers = Array<GalleryEntry?>(repeating: nil, count: all.count)
         let wantedAlbumCovers: [String?] = all.map {
@@ -219,7 +222,7 @@ final class CollectionsModel: ObservableObject {
                 }
             }
             for idx in matchedAlbums {
-                albumCounts[idx] += 1; if albumCovers[idx] == nil { albumCovers[idx] = e }
+                albumFacts[idx].add(e.date); if albumCovers[idx] == nil { albumCovers[idx] = e }
                 if let wanted = wantedAlbumCovers[idx], customAlbumCovers[idx] == nil, matchesCover(e, wanted) {
                     customAlbumCovers[idx] = e
                 }
@@ -268,7 +271,7 @@ final class CollectionsModel: ObservableObject {
             let filter = GalleryFilter.album(title: album.title, localIds: album.localIds, cloudKey: album.path, albumId: album.id)
             let cover = customAlbumCovers[i] ?? albumCovers[i]
             if let cover { coverByAlbumId[album.id] = cover }
-            albumRowById[album.id] = .init(filter: filter, symbol: AlbumsView.userAlbumSymbol, count: albumCounts[i], cover: cover, nodeId: album.id, cloudKey: album.path)
+            albumRowById[album.id] = .init(filter: filter, symbol: AlbumsView.userAlbumSymbol, count: albumFacts[i].count, cover: cover, nodeId: album.id, cloudKey: album.path)
         }
 
         func buildRows(from nodes: [AlbumTreeNode]) -> [AlbumsView.Content.Row] {
@@ -286,7 +289,9 @@ final class CollectionsModel: ObservableObject {
                 }
             }
         }
-        albumRows += buildRows(from: mergedTree)
+        // Favorites and Screenshots stay first in every order, like the pinned albums in Photos.
+        let facts = Dictionary(zip(all.map(\.id), albumFacts), uniquingKeysWith: { first, _ in first })
+        albumRows += buildRows(from: AlbumFolderTree.sorted(mergedTree, by: sort, facts: facts))
         let defaultAlbums = albumRows.compactMap { $0 }
         if savedOrder.isEmpty {
             c.albums = defaultAlbums
@@ -849,6 +854,7 @@ private struct AlbumGrid: View {
         ids.removeAll { $0 == row.id }
         ids.insert(row.id, at: 0)
         Prefs.albumOrder = ids
+        Prefs.albumSort = .custom
         NotificationCenter.default.post(name: .albumsChanged, object: nil)
         Haptics.success()
     }
@@ -894,6 +900,7 @@ private struct AlbumFolderView: View {
 private struct AllAlbumsView: View {
     @EnvironmentObject private var collections: CollectionsModel
     @State private var reordering = false
+    @State private var sort = Prefs.albumSort
 
     var body: some View {
         ScrollView {
@@ -904,10 +911,25 @@ private struct AllAlbumsView: View {
         .toolbar {
             if collections.content.albums.count > 1 {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Reorder") { reordering = true }
+                    Menu {
+                        Picker("Sort Albums", selection: $sort) {
+                            ForEach(AlbumSort.allCases) { Text($0.title).tag($0) }
+                        }
+                        Divider()
+                        Button("Reorder…", systemImage: "line.3.horizontal") { reordering = true }
+                    } label: {
+                        Label("Sort Albums", systemImage: "arrow.up.arrow.down")
+                    }
                 }
             }
         }
+        .onChange(of: sort) { _, new in
+            guard new != Prefs.albumSort else { return }
+            Prefs.albumSort = new
+            NotificationCenter.default.post(name: .albumsChanged, object: nil)
+        }
+        // Dragging or Move to Top goes back to My Order.
+        .onReceive(NotificationCenter.default.publisher(for: .albumsChanged)) { _ in sort = Prefs.albumSort }
         .sheet(isPresented: $reordering) {
             ReorderAlbumsSheet(albums: collections.content.albums)
         }
@@ -939,6 +961,7 @@ private struct ReorderAlbumsSheet: View {
                 .onMove { from, to in
                     rows.move(fromOffsets: from, toOffset: to)
                     Prefs.albumOrder = rows.map(\.id)
+                    Prefs.albumSort = .custom
                     NotificationCenter.default.post(name: .albumsChanged, object: nil)
                 }
             }

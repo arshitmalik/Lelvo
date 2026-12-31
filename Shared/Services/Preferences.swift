@@ -70,6 +70,7 @@ enum Prefs {
         static let hideLockedFolderEntry = "hideLockedFolderEntry"
         /// Custom display order of album rows in Collections (local-only; row IDs).
         static let albumOrder = "albumOrder"
+        static let albumSort = "albumSort"
         /// Custom album cover photo per album title (local-only; normalized album title → item/entry id).
         static let albumCovers = "albumCovers"
     }
@@ -280,6 +281,11 @@ enum Prefs {
             if newValue.isEmpty { defaults.removeObject(forKey: Key.albumOrder) }
             else { defaults.set(newValue, forKey: Key.albumOrder) }
         }
+    }
+
+    static var albumSort: AlbumSort {
+        get { AlbumSort(rawValue: defaults.string(forKey: Key.albumSort) ?? "") ?? .custom }
+        set { defaults.set(newValue.rawValue, forKey: Key.albumSort) }
     }
 
     static var albumCovers: [String: String] {

@@ -171,6 +171,7 @@ final class MacLibraryIndex: ObservableObject {
 
         let baseTree = self.rawAlbumTree
         let smartTypes = self.rawSmartTypes
+        let sort = Prefs.albumSort
         // Single O(N) pass over `entries` for every sidebar count (including nested folder albums).
         let (prunedTree, idsByNode, pathsByNode, counts) = await Task.detached(priority: .utility) { () -> ([AlbumTreeNode], [String: Set<String>], [String: String], [SidebarItem: Int]) in
             let cloudNames = Set(entries.compactMap(\.item).flatMap { $0.albums ?? [] })
@@ -196,7 +197,7 @@ final class MacLibraryIndex: ObservableObject {
                 titleToSmart[s.title] = i
                 for id in s.ids { assetToSmart[id, default: []].append(i) }
             }
-            var albumCounts = Array(repeating: 0, count: leaves.count)
+            var albumFacts = Array(repeating: AlbumSort.Facts(), count: leaves.count)
             var smartCounts = Array(repeating: 0, count: smartTypes.count)
             var fav = 0, videos = 0, live = 0, notBacked = 0, cloudOnly = 0
             for e in entries {
@@ -212,7 +213,7 @@ final class MacLibraryIndex: ObservableObject {
                         if let idxs = pathToAlbums[MetaLog.albumName(name) ?? name] { matchedAlbums.formUnion(idxs) }
                     }
                 }
-                for idx in matchedAlbums { albumCounts[idx] += 1 }
+                for idx in matchedAlbums { albumFacts[idx].add(e.date) }
                 var matchedSmart = Set<Int>()
                 if let localId = e.asset?.localIdentifier, let idxs = assetToSmart[localId] { matchedSmart.formUnion(idxs) }
                 if let itemAlbums = e.item?.albums {
@@ -228,16 +229,18 @@ final class MacLibraryIndex: ObservableObject {
                 .notBackedUp: notBacked,
                 .cloudOnly: cloudOnly
             ]
-            var countsByAlbumId: [String: Int] = [:]
-            countsByAlbumId.reserveCapacity(leaves.count)
+            var factsByAlbumId: [String: AlbumSort.Facts] = [:]
+            factsByAlbumId.reserveCapacity(leaves.count)
             for (i, s) in smartTypes.enumerated() { out[.smart(s.title)] = smartCounts[i] }
             for (i, a) in leaves.enumerated() {
-                countsByAlbumId[a.id] = albumCounts[i]
-                out[.album(id: a.id, title: a.title)] = albumCounts[i]
+                factsByAlbumId[a.id] = albumFacts[i]
+                out[.album(id: a.id, title: a.title)] = albumFacts[i].count
             }
-            let pruned = AlbumFolderTree.pruning(mergedTree, albumCounts: countsByAlbumId, keepEmptyAlbums: false)
-            return (pruned, idsByNode, pathsByNode, out)
+            let pruned = AlbumFolderTree.pruning(mergedTree, albumCounts: factsByAlbumId.mapValues(\.count), keepEmptyAlbums: false)
+            return (AlbumFolderTree.sorted(pruned, by: sort, facts: factsByAlbumId), idsByNode, pathsByNode, out)
         }.value
+        // Another order was picked meanwhile; the refresh it started brings the right one.
+        guard sort == Prefs.albumSort else { return }
         self.albumTree = prunedTree
         self.albumIdsByNodeId = idsByNode
         self.albumPathByNodeId = pathsByNode
@@ -391,6 +394,7 @@ struct MacSidebar: View {
     @ObservedObject private var plus = PlusStore.shared
     @AppStorage(Prefs.Key.hideLockedFolderEntry) private var hideLockedFolderEntry = false
     @State private var albumsExpanded = true
+    @State private var albumSort = Prefs.albumSort
     @State private var typesExpanded = true
 
     var body: some View {
@@ -421,11 +425,31 @@ struct MacSidebar: View {
                 Section(isExpanded: $albumsExpanded) {
                     MacAlbumTreeRows(nodes: index.albumTree, row: row)
                 } header: {
-                    Text("Albums")
+                    HStack {
+                        Text("Albums")
+                        Spacer()
+                        Menu {
+                            Picker("Sort Albums", selection: $albumSort) {
+                                ForEach(AlbumSort.allCases) { Text($0 == .custom ? "Same as Photos" : $0.title).tag($0) }
+                            }
+                            .pickerStyle(.inline)
+                        } label: {
+                            Image(systemName: "arrow.up.arrow.down")
+                        }
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .help("Sort albums")
+                        .accessibilityLabel("Sort Albums")
+                    }
                 }
             }
         }
         .listStyle(.sidebar)
+        .onChange(of: albumSort) { _, new in
+            Prefs.albumSort = new
+            NotificationCenter.default.post(name: .albumsChanged, object: nil)
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             SidebarBackupCard()
                 .padding(.horizontal, 10)

@@ -320,6 +320,11 @@ their backups, so they aren't uploaded again.
 **Several devices, one library?**
 Yes. Sign in on each; they all back up into, and show, the same library.
 
+**Can I sort my albums?**
+Yes. On iPhone, open Collections → Albums → See All and tap the arrows. On the Mac, click the arrows beside Albums in
+the sidebar. Sort by newest or oldest photos, by name or by number of photos. My Order is the order in Photos, or the
+one you dragged them into.
+
 **Several libraries?**
 Yes: Settings → Library lists every library in your account. Switch, rename or create one without signing out.
 
