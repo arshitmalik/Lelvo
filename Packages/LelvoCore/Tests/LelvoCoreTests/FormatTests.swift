@@ -266,6 +266,57 @@ func sampleMeta() -> CaptionMeta {
     }
 }
 
+@Suite struct CGFEStartTests {
+    let key = SymmetricKey(size: .bits256)
+    static let mib = 1 << 20
+
+    /// What a reader gets from the first request for a file written with `chunkSize`, when it expects `expected`.
+    private func start(size: Int, chunkSize: Int, expected: Int? = nil) throws -> (plain: Data, start: CGFEStart?) {
+        let plain = vectorPlaintext(size)
+        let cipher = try FileCrypto.encrypt(data: plain, masterKey: key, chunkSize: chunkSize)
+        let length = CGFEStart.length(cipherSize: Int64(cipher.count), chunkSize: expected ?? chunkSize)
+        return (plain, CGFEStart(cipher.prefix(Int(length)), cipherSize: Int64(cipher.count), master: key))
+    }
+
+    /// One request gives the whole first MiB of an original (one chunk) and of a fast version (four).
+    @Test(arguments: [(FileCrypto.defaultChunkSize, 1), (FileCrypto.fastVersionChunkSize, 4)])
+    func holdsTheFirstMiBWhole(chunkSize: Int, count: Int) throws {
+        let (plain, start) = try start(size: 3 * Self.mib + 7, chunkSize: chunkSize)
+        let chunks = try #require(start).chunks
+        #expect(chunks.count == count)
+        #expect(chunks.reduce(Data(), +) == plain.prefix(Self.mib))
+        #expect(CGFEStart.chunkCount(chunkSize: chunkSize) == Int64(count))
+    }
+
+    /// Files shorter than a start, with a short last chunk or exactly on a boundary.
+    @Test(arguments: [0, 1, 300 << 10, 512 << 10, 1 << 20])
+    func aShortFileIsItsOwnStart(size: Int) throws {
+        for chunkSize in [FileCrypto.defaultChunkSize, FileCrypto.fastVersionChunkSize] {
+            let (plain, start) = try start(size: size, chunkSize: chunkSize)
+            #expect(try #require(start).chunks.reduce(Data(), +) == plain)
+        }
+    }
+
+    /// The header decides, not what the caller expected: a chunk that didn't fit is left out, never cut.
+    @Test func anUnexpectedChunkSizeStillReadsRight() throws {
+        let older = try start(size: 3 * Self.mib, chunkSize: FileCrypto.defaultChunkSize, expected: FileCrypto.fastVersionChunkSize)
+        #expect(try #require(older.start).chunks == [older.plain.prefix(Self.mib)])
+        let smaller = try start(size: 3 * Self.mib, chunkSize: FileCrypto.fastVersionChunkSize, expected: FileCrypto.defaultChunkSize)
+        #expect(try #require(smaller.start).chunks.reduce(Data(), +) == smaller.plain.prefix(768 << 10))
+    }
+
+    @Test func damagedOrForeignBytesGiveNothing() throws {
+        let cipher = try FileCrypto.encrypt(data: vectorPlaintext(2 * Self.mib), masterKey: key, chunkSize: FileCrypto.fastVersionChunkSize)
+        let size = Int64(cipher.count)
+        var flipped = cipher
+        flipped[1000] ^= 1
+        #expect(CGFEStart(flipped, cipherSize: size, master: key) == nil)
+        #expect(CGFEStart(cipher, cipherSize: size, master: SymmetricKey(size: .bits256)) == nil)
+        #expect(CGFEStart(cipher.prefix(5000), cipherSize: size, master: key) == nil)
+        #expect(CGFEStart(Data(), cipherSize: size, master: key) == nil)
+    }
+}
+
 @Suite struct SplitLayoutTests {
     @Test func partSizeForLimits() {
         #expect(PartLayout.partSize(forLimit: PartLayout.standardLimit) == 1999 * PartLayout.mib)

@@ -145,6 +145,12 @@ import LelvoCore
 }
 
 @Suite struct FastVersionChunkTests {
+    /// The uploader and the reader's first request both go by this.
+    @Test func onlyFastVersionsHaveSmallChunks() {
+        #expect(FileCrypto.chunkSize(role: "sp") == 256 << 10)
+        for role in ["o", "e", "pv", "t"] { #expect(FileCrypto.chunkSize(role: role) == 1 << 20) }
+    }
+
     /// Fast versions are written with 256 KiB chunks; random reads (what the player does) must still return the exact
     /// plaintext, across chunk boundaries and at the short last chunk.
     @Test func smallChunksDecryptAnyRange() throws {

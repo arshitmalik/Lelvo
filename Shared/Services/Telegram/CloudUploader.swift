@@ -56,7 +56,7 @@ final class CloudUploader: @unchecked Sendable {
         defer { try? FileManager.default.removeItem(at: workDir) }
 
         // 1. The stream to store: the original, or its CGFE ciphertext, made as the parts are written.
-        let chunk = resource.role == "sp" ? FileCrypto.fastVersionChunkSize : FileCrypto.defaultChunkSize
+        let chunk = FileCrypto.chunkSize(role: resource.role)
         let plainSize = try Self.size(of: resource.fileURL)
         let streamSize = encrypted ? FileCrypto.encryptedSize(plaintextSize: plainSize, chunkSize: chunk) : plainSize
         // Telegram's limit depends on the account (Premium), which the provider's fixed limits don't know.
