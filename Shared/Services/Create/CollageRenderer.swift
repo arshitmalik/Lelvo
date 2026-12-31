@@ -108,41 +108,12 @@ enum CollageRenderer {
         let pixels = line * CGFloat(image.width) / frame.width
         ctx.saveGState()
         shadow(ctx, down: 6, blur: 20, strength: 0.42, scale: scale)
-        if let sticker = sticker(image, border: pixels) {
+        if let sticker = SubjectCutout.sticker(image, line: pixels) {
             put(sticker, in: frame.insetBy(dx: -line * 2, dy: -line * 2), ctx: ctx)
         } else {
             put(image, in: frame, ctx: ctx)
         }
         ctx.restoreGState()
-    }
-
-    /// The cutout with a white line around it, like a sticker. The picture is two lines larger on every side.
-    private static func sticker(_ cutout: CGImage, border: CGFloat) -> CGImage? {
-        let image = CIImage(cgImage: cutout)
-        let room = image.extent.insetBy(dx: -border * 2, dy: -border * 2)
-        let clear = CIImage(color: .clear).cropped(to: room)
-        let white = CIFilter.colorMatrix()
-        white.inputImage = image
-        white.rVector = CIVector(x: 0, y: 0, z: 0, w: 0)
-        white.gVector = CIVector(x: 0, y: 0, z: 0, w: 0)
-        white.bVector = CIVector(x: 0, y: 0, z: 0, w: 0)
-        white.aVector = CIVector(x: 0, y: 0, z: 0, w: 1)
-        white.biasVector = CIVector(x: 1, y: 1, z: 1, w: 0)
-        let grow = CIFilter.morphologyMaximum()
-        grow.inputImage = white.outputImage?.composited(over: clear)
-        grow.radius = Float(border)
-        // Rounds off the corners that hair and fingers leave.
-        let soft = CIFilter.gaussianBlur()
-        soft.inputImage = grow.outputImage
-        soft.radius = Float(border * 0.45)
-        let sharp = CIFilter.colorMatrix()
-        sharp.inputImage = soft.outputImage
-        sharp.aVector = CIVector(x: 0, y: 0, z: 0, w: 6)
-        sharp.biasVector = CIVector(x: 1, y: 1, z: 1, w: -2.5)
-        let clamp = CIFilter.colorClamp()
-        clamp.inputImage = sharp.outputImage
-        guard let line = clamp.outputImage?.cropped(to: room) else { return nil }
-        return context.createCGImage(image.composited(over: line), from: room, format: .RGBA8, colorSpace: cutout.colorSpace ?? CGColorSpaceCreateDeviceRGB())
     }
 
     // MARK: - Background

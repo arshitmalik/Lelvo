@@ -34,7 +34,7 @@ final class CollageModel: ObservableObject {
     }
 
     let entries: [GalleryEntry]
-    /// The photos in the collage, oldest first.
+    /// The photos in the collage.
     @Published private(set) var chosen: Set<String> = []
     @Published private(set) var preview: CGImage?
     @Published private(set) var plan: Collage.Plan?
@@ -57,25 +57,29 @@ final class CollageModel: ObservableObject {
     private var loading: Task<Void, Never>?
     private var drawing: Task<Void, Never>?
 
-    private static let previewWidth: CGFloat = 1200
-    private static let previewPixels: CGFloat = 1100
+    private nonisolated static let previewWidth: CGFloat = 1200
+    private nonisolated static let previewPixels: CGFloat = 1100
 
     init(entries: [GalleryEntry]) { self.entries = entries }
 
     func start() async {
         guard known.isEmpty else { return }
         let entries = entries, store = AppEnvironment.shared.store
-        known = await Task.detached(priority: .userInitiated) {
-            let facts = (try? store.photoFacts()) ?? [:]
-            return Dictionary(entries.map { e in
-                let fact = facts[e.id]
-                let screenshot = e.asset?.mediaSubtypes.contains(.photoScreenshot) == true
-                return (e.id, Collage.Photo(id: e.id, date: e.date ?? .distantPast, aspect: 1, score: fact?.score,
-                                            isUtility: screenshot || fact?.utility == true, things: fact?.things ?? []))
-            }, uniquingKeysWith: { a, _ in a })
-        }.value
+        known = await Task.detached(priority: .userInitiated) { Self.known(entries, facts: (try? store.photoFacts()) ?? [:]) }.value
         chosen = Set(Collage.pick(Array(known.values)).map(\.id))
         load()
+    }
+
+    /// What search already knows about the photos, before any of them is loaded.
+    private nonisolated static func known(_ entries: [GalleryEntry], facts: [String: LibraryStore.PhotoFacts]) -> [String: Collage.Photo] {
+        var out: [String: Collage.Photo] = [:]
+        for e in entries {
+            let fact = facts[e.id]
+            let isScreenshot = e.asset?.mediaSubtypes.contains(.photoScreenshot) == true
+            out[e.id] = Collage.Photo(id: e.id, date: e.date ?? .distantPast, aspect: 1, score: fact?.score,
+                                      isUtility: isScreenshot || fact?.utility == true, things: fact?.things ?? [])
+        }
+        return out
     }
 
     func stop() {
@@ -136,14 +140,14 @@ final class CollageModel: ObservableObject {
         let missing = entries.filter { chosen.contains($0.id) && seen[$0.id] == nil }
         guard !missing.isEmpty else { reading = nil; draw(); return }
         reading = (0, missing.count)
+        let work = missing.compactMap { entry in known[entry.id].map { (entry: entry, photo: $0) } }
         loading = Task {
             await withTaskGroup(of: (String, Seen?).self) { group in
-                var waiting = missing.makeIterator()
-                func next() {
-                    guard let entry = waiting.next(), let photo = known[entry.id] else { return }
-                    group.addTask { (entry.id, await Self.read(entry, photo)) }
+                // Three at a time: each one holds a decoded photo and Vision's buffers.
+                var waiting = work.makeIterator()
+                for _ in 0..<3 {
+                    if let next = waiting.next() { group.addTask { (next.entry.id, await Self.read(next.entry, next.photo)) } }
                 }
-                for _ in 0..<3 { next() }
                 for await (id, result) in group {
                     if Task.isCancelled { return }
                     if let result {
@@ -153,7 +157,7 @@ final class CollageModel: ObservableObject {
                         chosen.remove(id)
                     }
                     reading = (min((reading?.done ?? 0) + 1, missing.count), missing.count)
-                    next()
+                    if let next = waiting.next() { group.addTask { (next.entry.id, await Self.read(next.entry, next.photo)) } }
                 }
             }
             guard !Task.isCancelled else { return }
@@ -230,7 +234,7 @@ final class CollageModel: ObservableObject {
             // The whole photo's size, from the size of the part that shows.
             let pixels = max(piece.frame.width / piece.crop.width, piece.frame.height / piece.crop.height) * width / plan.canvas.width
             guard pixels > previewPixels, let entry = entries[piece.id], let large = await picture(entry, pixels: min(pixels, 4000)) else { return small }
-            return piece.style == .cutouts ? CollageEye.cutout(of: large)?.0 ?? small : large
+            return piece.style == .cutouts ? SubjectCutout.cut(from: large)?.0 ?? small : large
         }
         try Task.checkCancellation()
         guard let image else { throw CollageError.failed }
