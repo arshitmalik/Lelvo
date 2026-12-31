@@ -14,7 +14,7 @@ jobs:
       - name: Draw
         run: |
           cp Shared/Services/Create/*.swift Lab/Sources/Lab/
-          cd Lab; swift build -c release 2>&1 | grep -E "error|warning: .*Create|Compiling Lab|Build" | tail -40
+          cd Lab; swift build -c release 2>&1 | grep -E "error|warning: .*Create|Compiling Lab|Build" | tail -60 | cut -c1-300
           .build/release/Lab
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
