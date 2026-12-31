@@ -1009,7 +1009,7 @@ final class PhotoLibraryService: @unchecked Sendable {
         case none = "no edit"
     }
 
-    /// Saves a picture Lelvo made (a collage) as a new photo. Without access to the library, Photos asks only for
+    /// Saves a picture Lelvo made as a new photo. Without access to the library, Photos asks only for
     /// permission to add photos.
     func addPhoto(at file: URL) async throws {
         let status = Self.authorizationStatus
@@ -1019,7 +1019,7 @@ final class PhotoLibraryService: @unchecked Sendable {
         try await PHPhotoLibrary.shared().performChanges {
             PHAssetCreationRequest.forAsset().addResource(with: .photo, fileURL: file, options: nil)
         }
-        appLog("Saved a collage to Photos")
+        appLog("Saved a new photo to Photos")
     }
 
     /// Restores `item` as a new asset from the downloaded `files` (by caption role, `RestorePlan`), trying the most
