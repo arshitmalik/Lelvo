@@ -258,12 +258,26 @@ public enum ShareCheck {
         }
         let words = #"nagar|marg|colony|vihar|enclave|apartments?|society|sector|phase|block|flat no|house no|h\.? ?no|plot no|street|road|lane|chowk|pin(?: ?code)?"#
         if !matches(#"\b(?:"# + words + #")\b"#, in: text, caseless: true).isEmpty, !matches(#"\d"#, in: text).isEmpty, text.count >= 8 {
-            found.append(0..<text.count)
+            // The whole line: the detector often leaves out "Flat".
+            return [0..<text.count]
         }
         return found
     }
 
     // MARK: - People
+
+    /// Faces found in the whole photo and again in parts of it (small ones only show up there), each once.
+    public static func distinct(_ boxes: [CGRect]) -> [CGRect] {
+        var out: [CGRect] = []
+        for box in boxes.sorted(by: { $0.width * $0.height > $1.width * $1.height }) {
+            let known = out.contains { other in
+                let shared = other.intersection(box)
+                return !shared.isNull && shared.width * shared.height > 0.4 * box.width * box.height
+            }
+            if !known { out.append(box) }
+        }
+        return out
+    }
 
     /// Which faces belong to people in the background: much smaller than the people the photo is of. `heights` are the
     /// faces' heights.

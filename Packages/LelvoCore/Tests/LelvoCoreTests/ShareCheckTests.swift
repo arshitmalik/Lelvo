@@ -81,7 +81,7 @@ final class ShareCheckTests: XCTestCase {
     }
 
     func testIndianAddress() {
-        XCTAssertEqual(found(page("Flat No 12, Shanti Vihar")).count, 1)
+        XCTAssertEqual(found(page("Flat No 12, Shanti Vihar")), ["address:Flat No 12, Shanti Vihar"])
         XCTAssertEqual(found(page("Beach Road")), [], "A street without a number says little")
     }
 
@@ -89,6 +89,11 @@ final class ShareCheckTests: XCTestCase {
         XCTAssertEqual(ShareCheck.background(heights: [0.3, 0.28, 0.05, 0.1]), [2, 3])
         XCTAssertEqual(ShareCheck.background(heights: [0.1, 0.09, 0.08]), [], "A group photo: everybody belongs in it")
         XCTAssertEqual(ShareCheck.background(heights: []), [])
+    }
+
+    func testAFaceFoundTwiceCountsOnce() {
+        let whole = CGRect(x: 0.4, y: 0.2, width: 0.2, height: 0.2), again = CGRect(x: 0.41, y: 0.21, width: 0.19, height: 0.19), other = CGRect(x: 0.1, y: 0.1, width: 0.05, height: 0.05)
+        XCTAssertEqual(ShareCheck.distinct([other, again, whole]), [whole, other])
     }
 
     func testTitles() {
