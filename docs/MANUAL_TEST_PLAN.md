@@ -331,6 +331,8 @@ Use the biggest real library you have, or a seeded one (see Automation). Polishe
 | 4.7  | Save to phone               | Lands in Photos / gallery with date               | ☑ sim | ☐   | ☐   | Auto | Auto 11-17: testViewerSaveAnswers (demo) + real round trip 1.19: bytes and date equal (sim; device check still Shahil) |
 | 4.8  | Favorite from viewer        | Syncs to grid                                     | ☑ sim demo | ☑ emu demo | ☐   | Claude | Heart in viewer: Favorites 0 → 1 item (ViewerTests) |
 | 4.9  | Delete from viewer          | Phone / backup / everywhere paths                 | ☑ sim | ☐   | ☐   | Auto | Auto 11-17: testViewerDeleteCancelKeepsTheItem (sim; device check still Shahil) |
+| 4.9b | Check Before Sharing        | Card, plate, phone number and a face behind somebody are found; tap uncovers, drag covers; the shared copy is a JPEG without place or date | ☐   | —   | ☐   |        |       |
+| 4.9c | Check Before Sharing, cloud-only photo | Says it isn't read; drag covers        | ☐   | —   | ☐   |        |       |
 | 4.10 | Live Photo play             | Press / chip; paired motion                       | ☐   | —   | ☐   |        |       |
 | 4.11 | Motion Photo play           | Chip / long press                                 | —   | ☐   | —   |        |       |
 | 4.12 | Video play / pause          | Starts without black forever                      | ☑ sim | ☐   | ☐   | Auto | Auto 11-17: testVideoControls (sim; device check still Shahil) |
