@@ -34,7 +34,7 @@ final class CollageModel: ObservableObject {
     }
 
     let entries: [GalleryEntry]
-    /// The photos in the collage, oldest first.
+    /// The photos in the collage.
     @Published private(set) var chosen: Set<String> = []
     @Published private(set) var preview: CGImage?
     @Published private(set) var plan: Collage.Plan?
@@ -65,17 +65,21 @@ final class CollageModel: ObservableObject {
     func start() async {
         guard known.isEmpty else { return }
         let entries = entries, store = AppEnvironment.shared.store
-        known = await Task.detached(priority: .userInitiated) {
-            let facts = (try? store.photoFacts()) ?? [:]
-            return Dictionary(entries.map { e in
-                let fact = facts[e.id]
-                let screenshot = e.asset?.mediaSubtypes.contains(.photoScreenshot) == true
-                return (e.id, Collage.Photo(id: e.id, date: e.date ?? .distantPast, aspect: 1, score: fact?.score,
-                                            isUtility: screenshot || fact?.utility == true, things: fact?.things ?? []))
-            }, uniquingKeysWith: { a, _ in a })
-        }.value
+        known = await Task.detached(priority: .userInitiated) { Self.known(entries, facts: (try? store.photoFacts()) ?? [:]) }.value
         chosen = Set(Collage.pick(Array(known.values)).map(\.id))
         load()
+    }
+
+    /// What search already knows about the photos, before any of them is loaded.
+    private nonisolated static func known(_ entries: [GalleryEntry], facts: [String: LibraryStore.PhotoFacts]) -> [String: Collage.Photo] {
+        var out: [String: Collage.Photo] = [:]
+        for e in entries {
+            let fact = facts[e.id]
+            let isScreenshot = e.asset?.mediaSubtypes.contains(.photoScreenshot) == true
+            out[e.id] = Collage.Photo(id: e.id, date: e.date ?? .distantPast, aspect: 1, score: fact?.score,
+                                      isUtility: isScreenshot || fact?.utility == true, things: fact?.things ?? [])
+        }
+        return out
     }
 
     func stop() {
