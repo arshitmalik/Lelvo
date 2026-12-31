@@ -57,8 +57,8 @@ final class CollageModel: ObservableObject {
     private var loading: Task<Void, Never>?
     private var drawing: Task<Void, Never>?
 
-    private static let previewWidth: CGFloat = 1200
-    private static let previewPixels: CGFloat = 1100
+    private nonisolated static let previewWidth: CGFloat = 1200
+    private nonisolated static let previewPixels: CGFloat = 1100
 
     init(entries: [GalleryEntry]) { self.entries = entries }
 
@@ -140,14 +140,14 @@ final class CollageModel: ObservableObject {
         let missing = entries.filter { chosen.contains($0.id) && seen[$0.id] == nil }
         guard !missing.isEmpty else { reading = nil; draw(); return }
         reading = (0, missing.count)
+        let work = missing.compactMap { entry in known[entry.id].map { (entry: entry, photo: $0) } }
         loading = Task {
             await withTaskGroup(of: (String, Seen?).self) { group in
-                var waiting = missing.makeIterator()
-                func next() {
-                    guard let entry = waiting.next(), let photo = known[entry.id] else { return }
-                    group.addTask { (entry.id, await Self.read(entry, photo)) }
+                // Three at a time: each one holds a decoded photo and Vision's buffers.
+                var waiting = work.makeIterator()
+                for _ in 0..<3 {
+                    if let next = waiting.next() { group.addTask { (next.entry.id, await Self.read(next.entry, next.photo)) } }
                 }
-                for _ in 0..<3 { next() }
                 for await (id, result) in group {
                     if Task.isCancelled { return }
                     if let result {
@@ -157,7 +157,7 @@ final class CollageModel: ObservableObject {
                         chosen.remove(id)
                     }
                     reading = (min((reading?.done ?? 0) + 1, missing.count), missing.count)
-                    next()
+                    if let next = waiting.next() { group.addTask { (next.entry.id, await Self.read(next.entry, next.photo)) } }
                 }
             }
             guard !Task.isCancelled else { return }
