@@ -154,7 +154,7 @@ extension Collage {
             let angle = dice.between(1.5, 5) * (i % 2 == variant % 2 ? 1 : -1) * .pi / 180
             let width = min(cell.width, cell.height * aspect) * grow
             let middle = CGPoint(x: cell.midX + dice.between(-0.03, 0.03) * cell.width, y: cell.midY + dice.between(-0.03, 0.03) * cell.height)
-            return print(photos[i], width: width, middle: middle, angle: angle, canvas: canvas)
+            return laid(photos[i], width: width, middle: middle, angle: angle, canvas: canvas)
         }
         return pieces.enumerated().sorted { a, b in
             let sizes = (a.element.frame.width * a.element.frame.height, b.element.frame.width * b.element.frame.height)
@@ -164,7 +164,7 @@ extension Collage {
 
     /// A whole photo lying at `middle`, moved or made smaller as needed: turned and with its border, all of it stays on
     /// the collage.
-    private static func print(_ photo: Photo, width: Double, middle: CGPoint, angle: Double, canvas: CGSize) -> Piece {
+    private static func laid(_ photo: Photo, width: Double, middle: CGPoint, angle: Double, canvas: CGSize) -> Piece {
         let height = width / photo.aspect
         let c = abs(cos(angle)), s = abs(sin(angle)), border = 1 + 2 * printBorder
         let room = CGSize(width: (width * c + height * s) * border, height: (width * s + height * c) * border)
@@ -187,7 +187,7 @@ extension Collage {
         case .prints:
             // As big as the print that was there.
             let width = (place.frame.width * place.frame.height * photo.aspect).squareRoot()
-            return print(photo, width: width, middle: CGPoint(x: place.frame.midX, y: place.frame.midY), angle: place.angle, canvas: canvas)
+            return laid(photo, width: width, middle: CGPoint(x: place.frame.midX, y: place.frame.midY), angle: place.angle, canvas: canvas)
         case .cutouts:
             let size = was.frame.size
             let x = min(max(place.frame.midX, size.width / 2), max(size.width / 2, canvas.width - size.width / 2))

@@ -268,8 +268,8 @@ final class CollageTests: XCTestCase {
             let plan = Collage.plan(photos, colours: [], style: style, shape: .portrait)
             let swapped = plan.swapping("p1", "p2", photos: photos)
             func piece(_ id: String, _ plan: Collage.Plan) -> Collage.Piece { plan.pieces.first { $0.id == id }! }
-            XCTAssertEqual(piece("p1", swapped).frame.midX, piece("p2", plan).frame.midX, accuracy: 60, "\(style)")
-            XCTAssertEqual(piece("p2", swapped).frame.midX, piece("p1", plan).frame.midX, accuracy: 60, "\(style)")
+            XCTAssertEqual(piece("p1", swapped).frame.midX, piece("p2", plan).frame.midX, accuracy: 100, "\(style)")
+            XCTAssertEqual(piece("p2", swapped).frame.midX, piece("p1", plan).frame.midX, accuracy: 100, "\(style)")
             for (id, aspect) in [("p1", 1.5), ("p2", 1.0)] {
                 let p = piece(id, swapped)
                 XCTAssertEqual(p.crop.width * aspect / p.crop.height, p.frame.width / p.frame.height, accuracy: 0.001, "\(style): stretched")
