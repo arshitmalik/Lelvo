@@ -4,7 +4,7 @@ on:
   push:
     branches: [ui-shots]
 permissions:
-  contents: read
+  contents: write
 jobs:
   list:
     runs-on: ubuntu-latest
@@ -70,8 +70,12 @@ jobs:
       - name: Screenshots
         if: ${{ !cancelled() }}
         run: xcrun xcresulttool export attachments --path build/TestResults.xcresult --output-path build/shots; ls build/shots | head -50
-      - uses: actions/upload-artifact@v7
+      - name: Keep the pictures in this fork
         if: ${{ !cancelled() }}
-        with:
-          name: shots-${{ matrix.item.branch }}
-          path: build/shots
+        env:
+          OUT: shots-${{ matrix.item.branch }}
+        run: |
+          cd build/shots; cp ../ios.log . || true; for f in *.png; do sips -Z 1400 "$f" > /dev/null; done
+          git init -q -b "$OUT"; git add -A
+          git -c user.name=arshitmalik -c user.email=251551253+arshitmalik@users.noreply.github.com commit -qm "Test screenshots"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" "$OUT"
