@@ -164,6 +164,13 @@ extension TakeoutPlannedItem {
         return item
     }
 
+    /// The album the user chose for the whole import, beside the ones from Google. Nil when nothing changes.
+    public func addingImportAlbum(_ typed: String) -> TakeoutPlannedItem? {
+        guard let name = MetaLog.albumName(typed) else { return nil }
+        let item = addingLateDetails(albums: [name], favorite: false)
+        return item == self ? nil : item
+    }
+
     /// Files from this plan that were uploaded as their own items. Empty until that happens, so an edit or Live
     /// Photo video that stayed attached to its original is not listed as separate.
     public func entriesUploadedSeparately() -> [TakeoutSourceEntry] {

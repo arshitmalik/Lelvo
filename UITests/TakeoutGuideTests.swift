@@ -70,6 +70,18 @@ final class TakeoutGuideTests: XCTestCase {
         shot("import-dark-actions")
     }
 
+    func testImportOffersAnAlbum() {
+        openGuide("Google Photos", title: "Google Photos")
+        openImport()
+        let field = app.textFields["takeoutImportAlbum"].firstMatch
+        for _ in 0..<6 where !(field.exists && field.isHittable) { app.swipeUp() }
+        XCTAssertTrue(field.waitForExistence(timeout: 10), "The album field should show before the import starts")
+        field.tap()
+        field.typeText("My Google account")
+        XCTAssertEqual(field.value as? String, "My Google account")
+        shot("import-album")
+    }
+
     private func openGuide(_ label: String, title: String) {
         // Tools has one Import row; it opens a list of sources.
         for _ in 0..<4 { app.swipeDown() }

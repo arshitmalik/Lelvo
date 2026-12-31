@@ -168,6 +168,10 @@ Download the first zip and import it. When Lelvo says that zip is done, you can 
 Delete asks you to confirm, and it only appears once every photo and video in that zip is in your Telegram library.
 Lelvo never deletes a zip on its own. If the phone can't delete the file, delete it in Files.
 
+**I have more than one Google account. Can I keep them apart?**
+Yes. Import one account at a time, and type a name under **Add to an album** before you start. Everything from that
+account then goes into that album too, also the photos your library already has. Clear the list before the next account.
+
 **Some photos are waiting.**
 A photo with no date from Google, and none in the file, waits in case its details are in a zip you haven't added yet.
 When every zip is here, tap **That's all my files**. Those photos are imported with the date stored in the zip, and

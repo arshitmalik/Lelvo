@@ -72,6 +72,7 @@ struct TakeoutImportView: View {
             mainActionSection
             if step == .finished, !model.importedIds.isEmpty { showImportedSection }
             if step != .empty { filesSection }
+            if step == .ready || step == .resumable { albumSection }
             if showsAllFiles { allFilesSection }
             if showsNeedALook { needALookSection }
         }
@@ -541,6 +542,17 @@ struct TakeoutImportView: View {
             .padding(.vertical, 3)
             .background(color.opacity(0.14), in: Capsule())
             .fixedSize()
+    }
+
+    private var albumSection: some View {
+        Section {
+            TextField("Album name", text: $importer.album)
+                .accessibilityIdentifier("takeoutImportAlbum")
+        } header: {
+            Text("Add to an album")
+        } footer: {
+            Text("Optional. Everything in this import also goes into this album, for example one for each Google account.")
+        }
     }
 
     private var allFilesSection: some View {

@@ -38,6 +38,20 @@ import Testing
         #expect(TakeoutImportStep.laneCount(backupRunning: false) == 2)
     }
 
+    @Test func theImportsOwnAlbumJoinsGooglesAlbums() throws {
+        let file = TakeoutSourceEntry(sourceId: "A", entry: ZipEntry(path: "IMG_1.jpg", compressedSize: 1, size: 1, crc32: 1,
+                                                                     method: 0, localHeaderOffset: 0, modified: nil))
+        let item = TakeoutPlannedItem(key: "k", kind: .photo, primary: file, pairedVideo: nil, edited: nil, copies: [],
+                                      albums: ["Goa 2019"], sidecar: nil, dateSource: .fileWillTell)
+        let added = try #require(item.addingImportAlbum("  Work account "))
+        #expect(added.albums == ["Goa 2019", "Work account"])
+        // Nothing to write when it is there already, or when nothing was typed.
+        #expect(added.addingImportAlbum("Work account") == nil)
+        #expect(item.addingImportAlbum("Goa 2019") == nil)
+        #expect(item.addingImportAlbum("   ") == nil)
+        #expect(added.sidecar == nil && added.key == item.key)
+    }
+
     @Test func failedRowsKeepTheRunOpen() {
         #expect(TakeoutImportStep.openCount([.failed: 2, .done: 3]) == 2)
         #expect(TakeoutImportStep.openCount([.pending: 1, .uploading: 1, .waitingForDetails: 1, .failed: 1]) == 4)
