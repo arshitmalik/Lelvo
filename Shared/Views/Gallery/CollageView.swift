@@ -234,7 +234,7 @@ final class CollageModel: ObservableObject {
             // The whole photo's size, from the size of the part that shows.
             let pixels = max(piece.frame.width / piece.crop.width, piece.frame.height / piece.crop.height) * width / plan.canvas.width
             guard pixels > previewPixels, let entry = entries[piece.id], let large = await picture(entry, pixels: min(pixels, 4000)) else { return small }
-            return piece.style == .cutouts ? CollageEye.cutout(of: large)?.0 ?? small : large
+            return piece.style == .cutouts ? SubjectCutout.cut(from: large)?.0 ?? small : large
         }
         try Task.checkCancellation()
         guard let image else { throw CollageError.failed }
