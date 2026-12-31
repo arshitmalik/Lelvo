@@ -92,7 +92,8 @@ final class CollageTests: XCTestCase {
         for shape in Collage.Shape.allCases {
             let photos = corners.enumerated().map { photo($0.offset, aspect: $0.offset % 2 == 0 ? 0.75 : 1.333, focus: $0.element, face: 0.2) }
             for (piece, corner) in zip(Collage.tiles(photos, canvas: shape.canvas, variant: 0), corners) {
-                XCTAssertTrue(piece.crop.insetBy(dx: -0.001, dy: -0.001).contains(corner), "\(shape): a face is cut: \(piece.crop) \(corner) \(piece.frame)")
+                let seen = piece.crop.intersection(corner)
+                XCTAssertEqual(seen.width * seen.height, corner.width * corner.height, accuracy: 0.0001, "\(shape): a face is cut")
             }
         }
     }
@@ -260,13 +261,27 @@ final class CollageTests: XCTestCase {
 
     // MARK: - The whole plan
 
-    func testPlanAndTouch() {
+    func testSwappingTwoPhotos() {
+        let photos = [photo(0, aspect: 0.75), photo(1, aspect: 1.5, subject: CGRect(x: 0.2, y: 0.2, width: 0.4, height: 0.8)),
+                      photo(2, aspect: 1, subject: CGRect(x: 0.2, y: 0.2, width: 0.4, height: 0.8)), photo(3, aspect: 0.75)]
+        for style in Collage.Style.allCases {
+            let plan = Collage.plan(photos, colours: [], style: style, shape: .portrait)
+            let swapped = plan.swapping("p1", "p2", photos: photos)
+            func piece(_ id: String, _ plan: Collage.Plan) -> Collage.Piece { plan.pieces.first { $0.id == id }! }
+            XCTAssertEqual(piece("p1", swapped).frame.midX, piece("p2", plan).frame.midX, accuracy: 60, "\(style)")
+            XCTAssertEqual(piece("p2", swapped).frame.midX, piece("p1", plan).frame.midX, accuracy: 60, "\(style)")
+            for (id, aspect) in [("p1", 1.5), ("p2", 1.0)] {
+                let p = piece(id, swapped)
+                XCTAssertEqual(p.crop.width * aspect / p.crop.height, p.frame.width / p.frame.height, accuracy: 0.001, "\(style): stretched")
+            }
+            XCTAssertEqual(plan.swapping("p1", "gone", photos: photos), plan)
+        }
+    }
+
+    func testPlanWithoutColoursOrPhotos() {
         let photos = (0..<5).map { photo($0) }
         let plan = Collage.plan(photos, colours: [], style: .prints, shape: .square, variant: 0, backdrop: 0)
         XCTAssertEqual(plan.backdrop, .plain)
-        let top = plan.pieces.last!
-        XCTAssertEqual(plan.piece(at: CGPoint(x: top.frame.midX, y: top.frame.midY))?.id, top.id)
-        XCTAssertNil(plan.piece(at: CGPoint(x: 1, y: 1)))
         XCTAssertTrue(Collage.plan([], colours: [], style: .tiles, shape: .square).pieces.isEmpty)
         // Cutouts of photos without a subject fall back to prints.
         XCTAssertEqual(Collage.plan(photos, colours: [], style: .cutouts, shape: .square).pieces.first?.style, .prints)

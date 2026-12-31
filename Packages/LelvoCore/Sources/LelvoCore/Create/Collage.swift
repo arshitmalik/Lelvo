@@ -107,13 +107,15 @@ public enum Collage {
             self.backdrop = backdrop
         }
 
-        /// The photo drawn on top at a point of the canvas.
-        public func piece(at point: CGPoint) -> Piece? {
-            pieces.last { piece in
-                let dx = point.x - piece.frame.midX, dy = point.y - piece.frame.midY
-                let c = cos(-piece.angle), s = sin(-piece.angle)
-                return abs(dx * c - dy * s) <= piece.frame.width / 2 && abs(dx * s + dy * c) <= piece.frame.height / 2
-            }
+        /// The same collage with two photos in each other's place.
+        public func swapping(_ a: String, _ b: String, photos: [Photo]) -> Plan {
+            guard a != b, let i = pieces.firstIndex(where: { $0.id == a }), let j = pieces.firstIndex(where: { $0.id == b }),
+                  let first = photos.first(where: { $0.id == a }), let second = photos.first(where: { $0.id == b }) else { return self }
+            var pieces = pieces
+            // The place keeps its spot in the order, so what was in front stays in front.
+            pieces[i] = Collage.piece(second, inPlaceOf: self.pieces[i], was: self.pieces[j], canvas: canvas)
+            pieces[j] = Collage.piece(first, inPlaceOf: self.pieces[j], was: self.pieces[i], canvas: canvas)
+            return Plan(canvas: canvas, pieces: pieces, backdrop: backdrop)
         }
     }
 

@@ -152,24 +152,48 @@ extension Collage {
             // A little bigger than its place, so the prints touch.
             let grow = photos.count == 1 ? 0.92 : 1.06
             let angle = dice.between(1.5, 5) * (i % 2 == variant % 2 ? 1 : -1) * .pi / 180
-            var width = min(cell.width, cell.height * aspect) * grow, height = width / aspect
-            // The room it takes when turned, with its border: all of it stays on the collage.
-            let c = abs(cos(angle)), s = abs(sin(angle)), border = 1.09
-            var turned = CGSize(width: (width * c + height * s) * border, height: (width * s + height * c) * border)
-            let fit = min(1, canvas.width / turned.width, canvas.height / turned.height)
-            width *= fit
-            height *= fit
-            turned = CGSize(width: turned.width * fit, height: turned.height * fit)
-            let x = cell.midX + dice.between(-0.03, 0.03) * cell.width, y = cell.midY + dice.between(-0.03, 0.03) * cell.height
-            let middle = CGPoint(x: min(max(x, turned.width / 2), canvas.width - turned.width / 2),
-                                 y: min(max(y, turned.height / 2), canvas.height - turned.height / 2))
-            return Piece(id: photos[i].id, style: .prints, frame: CGRect(x: middle.x - width / 2, y: middle.y - height / 2, width: width, height: height),
-                         crop: CGRect(x: 0, y: 0, width: 1, height: 1), angle: angle)
+            let width = min(cell.width, cell.height * aspect) * grow
+            let middle = CGPoint(x: cell.midX + dice.between(-0.03, 0.03) * cell.width, y: cell.midY + dice.between(-0.03, 0.03) * cell.height)
+            return print(photos[i], width: width, middle: middle, angle: angle, canvas: canvas)
         }
         return pieces.enumerated().sorted { a, b in
             let sizes = (a.element.frame.width * a.element.frame.height, b.element.frame.width * b.element.frame.height)
             return sizes.0 != sizes.1 ? sizes.0 > sizes.1 : a.offset < b.offset
         }.map(\.element)
+    }
+
+    /// A whole photo lying at `middle`, moved or made smaller as needed: turned and with its border, all of it stays on
+    /// the collage.
+    private static func print(_ photo: Photo, width: Double, middle: CGPoint, angle: Double, canvas: CGSize) -> Piece {
+        let height = width / photo.aspect
+        let c = abs(cos(angle)), s = abs(sin(angle)), border = 1 + 2 * printBorder
+        let room = CGSize(width: (width * c + height * s) * border, height: (width * s + height * c) * border)
+        let fit = min(1, canvas.width / room.width, canvas.height / room.height)
+        let size = CGSize(width: width * fit, height: height * fit)
+        let x = min(max(middle.x, room.width * fit / 2), canvas.width - room.width * fit / 2)
+        let y = min(max(middle.y, room.height * fit / 2), canvas.height - room.height * fit / 2)
+        return Piece(id: photo.id, style: .prints, frame: CGRect(x: x - size.width / 2, y: y - size.height / 2, width: size.width, height: size.height),
+                     crop: CGRect(x: 0, y: 0, width: 1, height: 1), angle: angle)
+    }
+
+    /// The white border of a print, as a part of the photo's shorter side.
+    public static let printBorder = 0.045
+
+    /// `photo` where `place` is; `was` is the piece it had until now.
+    static func piece(_ photo: Photo, inPlaceOf place: Piece, was: Piece, canvas: CGSize) -> Piece {
+        switch place.style {
+        case .tiles:
+            return Piece(id: photo.id, style: .tiles, frame: place.frame, crop: crop(photo, to: place.frame), angle: 0)
+        case .prints:
+            // As big as the print that was there.
+            let width = (place.frame.width * place.frame.height * photo.aspect).squareRoot()
+            return print(photo, width: width, middle: CGPoint(x: place.frame.midX, y: place.frame.midY), angle: place.angle, canvas: canvas)
+        case .cutouts:
+            let size = was.frame.size
+            let x = min(max(place.frame.midX, size.width / 2), max(size.width / 2, canvas.width - size.width / 2))
+            return Piece(id: photo.id, style: .cutouts, frame: CGRect(x: x - size.width / 2, y: place.frame.maxY - size.height, width: size.width, height: size.height),
+                         crop: was.crop, angle: 0)
+        }
     }
 
     // MARK: - Cutouts
