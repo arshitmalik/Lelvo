@@ -1,5 +1,5 @@
-sea|photo01.jpg,photo03.jpg,photo04.jpg,photo06.jpg,photo12.jpg,photo31.jpg,photo32.jpg|ocean|tiles/portrait/0/0,tiles/portrait/1/1,tiles/square/0/2,prints/portrait/0/0,prints/story/1/1,tiles/story/0/3
-city|photo15.jpg,photo20.jpg,photo25.jpg,photo17.jpg,photo21.jpg,photo37.jpg||tiles/portrait/0/0,prints/square/0/0,prints/portrait/2/1,tiles/landscape/0/1
-people|astronaut.jpg,photo23.jpg,photo33.jpg,photo27.jpg,chelsea.jpg|celebration|tiles/portrait/0/0,prints/portrait/0/1,cutouts/square/0/0,cutouts/portrait/1/1
-stars|astronaut.jpg,chelsea.jpg,rocket.jpg,coffee.jpg,photo21.jpg,photo40.jpg||cutouts/portrait/0/1,cutouts/square/1/2,cutouts/story/2/0,cutouts/landscape/0/0
-warm|photo14.jpg,photo22.jpg,photo23.jpg,photo24.jpg,photo29.jpg,photo33.jpg,photo36.jpg,photo09.jpg,photo30.jpg|flower|tiles/portrait/0/0,tiles/square/1/1,prints/portrait/0/2,prints/square/1/4
+people|astronaut.jpg,photo23.jpg,photo33.jpg,photo27.jpg,chelsea.jpg|celebration|cutouts/square/0/0,cutouts/portrait/1/1
+stars|astronaut.jpg,chelsea.jpg,rocket.jpg,coffee.jpg,photo21.jpg,photo40.jpg,photo33.jpg||cutouts/portrait/0/1,cutouts/square/1/2,cutouts/story/2/0,cutouts/landscape/0/0
+group|astronaut.jpg,astro2.jpg,astro3.jpg,astro4.jpg,astro5.jpg|celebration|cutouts/portrait/0/1,cutouts/square/2/2,cutouts/story/4/0,cutouts/landscape/0/1,cutouts/portrait/1/0
+duo|astronaut.jpg,astro4.jpg|snow|cutouts/portrait/0/1,cutouts/square/0/2
+food|photo14.jpg,coffee.jpg,photo33.jpg|food|tiles/portrait/0/0,prints/square/0/1
