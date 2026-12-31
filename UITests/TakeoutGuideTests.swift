@@ -70,6 +70,17 @@ final class TakeoutGuideTests: XCTestCase {
         shot("import-dark-actions")
     }
 
+    /// The sample names one person. The switch is off until the user turns it on.
+    func testPeopleAlbumsAreOffUntilAsked() {
+        openGuide("Google Photos", title: "Google Photos")
+        openImport()
+        let toggle = app.switches["Make albums from people"].firstMatch
+        for _ in 0..<6 where !(toggle.exists && toggle.isHittable) { app.swipeUp() }
+        XCTAssertTrue(toggle.waitForExistence(timeout: 10), "The switch should show when the export names people")
+        XCTAssertEqual(toggle.value as? String, "0")
+        shot("import-people")
+    }
+
     private func openGuide(_ label: String, title: String) {
         // Tools has one Import row; it opens a list of sources.
         for _ in 0..<4 { app.swipeDown() }

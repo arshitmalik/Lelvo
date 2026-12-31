@@ -38,6 +38,23 @@ import Testing
         #expect(TakeoutImportStep.laneCount(backupRunning: false) == 2)
     }
 
+    @Test func peopleBecomeAlbumsInOneFolder() throws {
+        let file = TakeoutSourceEntry(sourceId: "A", entry: ZipEntry(path: "IMG_1.jpg", compressedSize: 1, size: 1, crc32: 1,
+                                                                     method: 0, localHeaderOffset: 0, modified: nil))
+        func item(_ people: [String]?) -> TakeoutPlannedItem {
+            TakeoutPlannedItem(key: "k", kind: .photo, primary: file, pairedVideo: nil, edited: nil, copies: [],
+                               albums: ["Goa 2019"], sidecar: TakeoutSidecar(people: people), dateSource: .fileWillTell)
+        }
+        let added = try #require(item(["Ravi", "Asha"]).addingPeopleAlbums())
+        #expect(added.albums == ["Goa 2019", "People \u{203A} Asha", "People \u{203A} Ravi"])
+        #expect(AlbumFolderTree.splitPath(added.albums[1]).folders == ["People"])
+        #expect(added.addingPeopleAlbums() == nil)
+        #expect(item(nil).addingPeopleAlbums() == nil)
+        // A name can't open a folder of its own.
+        let odd = try #require(item(["A \u{203A} B"]).addingPeopleAlbums())
+        #expect(AlbumFolderTree.splitPath(try #require(odd.albums.last)).folders == ["People"])
+    }
+
     @Test func failedRowsKeepTheRunOpen() {
         #expect(TakeoutImportStep.openCount([.failed: 2, .done: 3]) == 2)
         #expect(TakeoutImportStep.openCount([.pending: 1, .uploading: 1, .waitingForDetails: 1, .failed: 1]) == 4)

@@ -168,6 +168,10 @@ Download the first zip and import it. When Lelvo says that zip is done, you can 
 Delete asks you to confirm, and it only appears once every photo and video in that zip is in your Telegram library.
 Lelvo never deletes a zip on its own. If the phone can't delete the file, delete it in Files.
 
+**Do the names I gave people in Google Photos come along?**
+If you want. Google's export says who is in a photo when you named them. Turn on **Make albums from people** before you
+start, and each person gets an album in a folder called People. Lelvo only uses those names; it doesn't look at faces.
+
 **Some photos are waiting.**
 A photo with no date from Google, and none in the file, waits in case its details are in a zip you haven't added yet.
 When every zip is here, tap **That's all my files**. Those photos are imported with the date stored in the zip, and

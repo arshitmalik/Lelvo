@@ -72,6 +72,7 @@ struct TakeoutImportView: View {
             mainActionSection
             if step == .finished, !model.importedIds.isEmpty { showImportedSection }
             if step != .empty { filesSection }
+            if model.people > 0, step == .ready || step == .resumable { peopleSection }
             if showsAllFiles { allFilesSection }
             if showsNeedALook { needALookSection }
         }
@@ -543,6 +544,16 @@ struct TakeoutImportView: View {
             .fixedSize()
     }
 
+    private var peopleSection: some View {
+        Section {
+            Toggle("Make albums from people", isOn: $importer.peopleAlbums)
+        } footer: {
+            Text(model.people == 1
+                 ? "You named 1 person in Google Photos. They get an album in a folder called People."
+                 : "You named \(model.people.formatted()) people in Google Photos. Each gets an album in a folder called People.")
+        }
+    }
+
     private var allFilesSection: some View {
         Section {
             Button("That's all my files") {
@@ -779,6 +790,8 @@ private final class TakeoutImportModel: ObservableObject {
     @Published private(set) var failed: [String] = []
     @Published private(set) var undated: [String] = []
     @Published private(set) var notImported: [String] = []
+    /// How many different people Google's files name.
+    @Published private(set) var people = 0
     @Published private(set) var loaded = false
     /// The newest imported photos, for the strip under the progress.
     @Published private(set) var recent: [RecentThumb] = []
@@ -811,6 +824,7 @@ private final class TakeoutImportModel: ObservableObject {
             failed = snapshot.failed
             undated = snapshot.undated
             notImported = snapshot.notImported
+            people = snapshot.people
             importedIds = snapshot.importedIds
             loaded = true
             await loadRecent(snapshot.recentIds, generation: generation)
@@ -849,6 +863,7 @@ private final class TakeoutImportModel: ObservableObject {
         var failed: [String]
         var undated: [String]
         var notImported: [String]
+        var people: Int
         var recentIds: [String]
         var importedIds: Set<String>
     }
@@ -890,6 +905,7 @@ private final class TakeoutImportModel: ObservableObject {
             failed: lists.failed,
             undated: lists.undated,
             notImported: lists.notMedia,
+            people: Set(items.flatMap { $0.0.sidecar?.people ?? [] }).count,
             recentIds: (try? store.recentImportedItemIds(limit: 6)) ?? [],
             importedIds: Set((try? store.recentImportedItemIds(limit: Int.max)) ?? []))
     }
@@ -924,7 +940,7 @@ enum TakeoutFixture {
     private static let tinyJPEG = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wCEAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB"
         + "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAA//aAAgBAQABPxA="
 
-    private static let sidecar = #"{"title":"IMG_0001.jpg","photoTakenTime":{"timestamp":"1562257320"}}"#
+    private static let sidecar = #"{"title":"IMG_0001.jpg","photoTakenTime":{"timestamp":"1562257320"},"people":[{"name":"Sample"}]}"#
 }
 #endif
 

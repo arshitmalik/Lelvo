@@ -21,6 +21,18 @@ import Foundation
         #expect(s.title == "IMG_1234.jpg")
     }
 
+    @Test func peopleAreTheNamesTheUserGave() throws {
+        #expect(try #require(sidecar(full)).people == ["Someone"])
+        #expect(try #require(sidecar(#"{"title":"a.jpg","people":[{"name":" Asha "},{"name":""},{}]}"#)).people == ["Asha"])
+        #expect(try #require(sidecar(#"{"title":"a.jpg","people":[]}"#)).people == nil)
+        #expect(try #require(sidecar(#"{"title":"a.jpg"}"#)).people == nil)
+    }
+
+    @Test func aPlanSavedByAnOlderVersionStillOpens() throws {
+        let old = Data(#"{"title":"a.jpg","favorite":true}"#.utf8)
+        #expect(try JSONDecoder().decode(TakeoutSidecar.self, from: old) == TakeoutSidecar(title: "a.jpg", favorite: true))
+    }
+
     @Test func zeroGeoIsNoPlace() throws {
         let s = try #require(sidecar("""
         {"title":"a.jpg","photoTakenTime":{"timestamp":"1"},

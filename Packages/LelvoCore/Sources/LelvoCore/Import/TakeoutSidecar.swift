@@ -9,15 +9,18 @@ public struct TakeoutSidecar: Equatable, Sendable, Codable {
     public var longitude: Double?
     public var altitude: Double?
     public var favorite: Bool
+    /// The people the user named in Google Photos. Optional, so an import planned by an older version still opens.
+    public var people: [String]?
 
     public init(title: String? = nil, takenAt: Date? = nil, latitude: Double? = nil, longitude: Double? = nil,
-                altitude: Double? = nil, favorite: Bool = false) {
+                altitude: Double? = nil, favorite: Bool = false, people: [String]? = nil) {
         self.title = title
         self.takenAt = takenAt
         self.latitude = latitude
         self.longitude = longitude
         self.altitude = altitude
         self.favorite = favorite
+        self.people = people
     }
 
     public static func parse(_ data: Data) -> TakeoutSidecar? {
@@ -30,10 +33,12 @@ public struct TakeoutSidecar: Equatable, Sendable, Codable {
         // Prefer photoTakenTime; fall back to creationTime when absent. Pre-1970 scanned photos have negative timestamps.
         let takenSeconds = raw.photoTakenTime?.timestamp.value ?? raw.creationTime?.timestamp.value
         let takenAt = takenSeconds.flatMap { $0 != 0 && $0.isFinite ? Date(timeIntervalSince1970: $0) : nil }
+        let people = (raw.people ?? []).compactMap { $0.name.flatMap(MetaLog.albumName) }
         return TakeoutSidecar(title: raw.title, takenAt: takenAt,
                               latitude: place?.latitude, longitude: place?.longitude,
                               altitude: place.flatMap { $0.altitude },
-                              favorite: raw.favorited ?? false)
+                              favorite: raw.favorited ?? false,
+                              people: people.isEmpty ? nil : people)
     }
 
     private struct Raw: Decodable {
@@ -43,6 +48,11 @@ public struct TakeoutSidecar: Equatable, Sendable, Codable {
         var geoData: Geo?
         var geoDataExif: Geo?
         var favorited: Bool?
+        var people: [Person]?
+    }
+
+    private struct Person: Decodable {
+        var name: String?
     }
 
     struct Time: Decodable {

@@ -164,6 +164,14 @@ extension TakeoutPlannedItem {
         return item
     }
 
+    /// One album for each person Google's file names, inside a folder called People. Nil when nothing changes.
+    public func addingPeopleAlbums() -> TakeoutPlannedItem? {
+        guard let people = sidecar?.people, !people.isEmpty else { return nil }
+        let item = addingLateDetails(albums: people.map { AlbumFolderTree.encodedPath(folders: ["People"], album: $0) },
+                                     favorite: false)
+        return item == self ? nil : item
+    }
+
     /// Files from this plan that were uploaded as their own items. Empty until that happens, so an edit or Live
     /// Photo video that stayed attached to its original is not listed as separate.
     public func entriesUploadedSeparately() -> [TakeoutSourceEntry] {

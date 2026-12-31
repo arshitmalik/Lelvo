@@ -20,10 +20,16 @@ private enum TakeoutImportMemory {
     static let allFilesKey = "takeoutAllFilesAdded"
     static let notMediaKey = "takeoutNotMediaCount"
     static let notesKey = "takeoutNotedNames"
+    static let peopleKey = "takeoutPeopleAlbums"
 
     static var allFilesAdded: Bool {
         get { UserDefaults.standard.bool(forKey: allFilesKey) }
         set { UserDefaults.standard.set(newValue, forKey: allFilesKey) }
+    }
+
+    static var peopleAlbums: Bool {
+        get { UserDefaults.standard.bool(forKey: peopleKey) }
+        set { UserDefaults.standard.set(newValue, forKey: peopleKey) }
     }
 
     static var notMedia: Int {
@@ -186,6 +192,10 @@ final class TakeoutImporter: ObservableObject {
     @Published private(set) var notMedia: Int = 0
     /// The user said every zip is here. Waiting photos can then use the date stored on the zip entry.
     @Published private(set) var allFilesAdded = false
+    /// Albums from the people the user named in Google Photos. Off until the user asks.
+    @Published var peopleAlbums = false {
+        didSet { if peopleAlbums != oldValue { TakeoutImportMemory.peopleAlbums = peopleAlbums } }
+    }
     /// Why the import is waiting or stopped, in the same words backup uses for Wi-Fi.
     @Published private(set) var message: String?
 
@@ -287,6 +297,7 @@ final class TakeoutImporter: ObservableObject {
         let store = env.store
         try await Task.detached { try store.clearImport() }.value
         TakeoutImportMemory.allFilesAdded = false
+        peopleAlbums = false
         TakeoutImportMemory.notMedia = 0
         TakeoutImportMemory.notes = []
         counts = [:]
@@ -328,6 +339,7 @@ final class TakeoutImporter: ObservableObject {
             self.counts = snap.counts
             self.notMedia = snap.notMedia
             self.allFilesAdded = TakeoutImportMemory.allFilesAdded
+            self.peopleAlbums = TakeoutImportMemory.peopleAlbums
             if snap.noRows {
                 self.state = .idle
             } else if open == 0 {
@@ -608,7 +620,12 @@ final class TakeoutImporter: ObservableObject {
     /// Extracts into `staging/import-<digest>/` and deletes that folder on every exit, including a throw.
     /// The digest stands in for the item key: the key contains `|` and the original file name.
     nonisolated private func send(key: String, laneKey: String, epoch: Int, sources: OpenSources) async throws {
-        guard let row = try? env.store.importItem(key: key) else { return }
+        guard var row = try? env.store.importItem(key: key) else { return }
+        // On the stored plan, like Google's own albums: a resumed upload and a photo already in the library get them too.
+        if TakeoutImportMemory.peopleAlbums, let withPeople = row.0.addingPeopleAlbums() {
+            try env.store.upsertPlanned([withPeople])
+            row.0 = withPeople
+        }
         let (planned, status, storedId) = row
         let filename = ImportPaths.fileName(planned.primary.entry.path)
         let needed = await bytesNeeded(planned)

@@ -748,6 +748,7 @@ Moved into the main plan: Mac runs every row that applies, plus Phase M.
 | B.7 | Kill mid-import → resumes where it stopped           | ☐   | ☐   |        |       |
 | B.8 | Zip bigger than free phone space                     | ☐   | ☐   |        |       |
 | B.9 | Non-English Takeout folder names                     | ☐   | ☐   |        |       |
+| B.10 | Albums from people: off by default, in folder People | ☐   | ☐   |        |       |
 
 ---
 
