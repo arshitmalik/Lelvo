@@ -3,6 +3,7 @@
 
     Shared/Views/Brand/LelvoMark.swift          the mark as SwiftUI shapes, and the brand colours
     iOS AppIcon (default, dark, tinted)         iOS/Resources/Assets.xcassets/AppIcon.appiconset
+    iOS icons to choose in Settings             iOS/Resources/Assets.xcassets/AppIcon-<name>.appiconset
     macOS AppIcon (16 to 1024)                  macOS/Resources/Assets.xcassets/AppIcon.appiconset
     iOS launch screen                           LaunchMark.imageset and LaunchBackground.colorset
     website icons                               website/favicon.svg, apple-touch-icon.png, icon-192.png, icon-512.png
@@ -61,6 +62,35 @@ def ios_icon(brand: dict, variant: str) -> str:
         return svg(n, f'<rect width="{n}" height="{n}" fill="#000"/>' + mark_group("#FFFFFF", 640, 512, 520))
     return svg(n, f'<rect width="{n}" height="{n}" fill="url(#g)"/>' + mark_group("#FFFFFF", 640, 512, 520),
                gradient("g", brand, n))
+
+
+def ios_alternates(brand: dict, assets: Path) -> None:
+    """The icons people can choose in Settings. Add a name here, in AppIconChoice and in project.yml. Each keeps its look
+    in dark mode, and all share the grayscale version that iOS tints."""
+    n = 1024
+    violet = (f'<linearGradient id="v" gradientUnits="userSpaceOnUse" x1="0" y1="{H}" x2="{W}" y2="0">'
+              f'<stop offset="0" stop-color="{brand["violet"]}"/><stop offset="1" stop-color="{brand["deep"]}"/></linearGradient>')
+    icons = {
+        "Midnight": ios_icon(brand, "dark"),
+        "Black": ios_icon(brand, "tinted"),
+        "Light": svg(n, f'<rect width="{n}" height="{n}" fill="#FFF"/>' + mark_group("url(#v)", 640, 512, 520), violet),
+    }
+    for name, text in icons.items():
+        folder = assets / f"AppIcon-{name}.appiconset"
+        # Without a dark version of its own, iOS may darken an icon by itself.
+        for file in ("icon.png", "icon-dark.png"):
+            render(text, folder / file, n, opaque=True)
+        render(ios_icon(brand, "tinted"), folder / "icon-tinted.png", n, opaque=True)
+        (folder / "Contents.json").write_text(json.dumps({
+            "images": [
+                {"filename": "icon.png", "idiom": "universal", "platform": "ios", "size": "1024x1024"},
+                {"appearances": [{"appearance": "luminosity", "value": "dark"}],
+                 "filename": "icon-dark.png", "idiom": "universal", "platform": "ios", "size": "1024x1024"},
+                {"appearances": [{"appearance": "luminosity", "value": "tinted"}],
+                 "filename": "icon-tinted.png", "idiom": "universal", "platform": "ios", "size": "1024x1024"},
+            ],
+            "info": {"author": "xcode", "version": 1},
+        }, indent=2) + "\n")
 
 
 def rounded_tile(brand: dict, n: int, inset: float, radius: float, shadow: bool) -> str:
@@ -326,6 +356,8 @@ def main() -> int:
         ],
         "info": {"author": "xcode", "version": 1},
     }, indent=2) + "\n")
+
+    ios_alternates(brand, ios)
 
     mac = ROOT / "macOS/Resources/Assets.xcassets/AppIcon.appiconset"
     mac_svg = rounded_tile(brand, 1024, 100, 185, shadow=True)

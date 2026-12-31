@@ -208,6 +208,13 @@ struct SettingsView: View {
                     NavigationLink { HelpSupportView(showHowBackupWorks: $showHowBackupWorks) } label: {
                         ToolLabel("Help & support", symbol: "questionmark.circle", tint: .secondary)
                     }
+                    #if os(iOS)
+                    if UIApplication.shared.supportsAlternateIcons {
+                        NavigationLink { AppIconView() } label: {
+                            ToolLabel("App icon", symbol: "app", tint: .gray)
+                        }
+                    }
+                    #endif
                     NavigationLink { AboutView() } label: {
                         ToolLabel("About", symbol: "info.circle", tint: .secondary)
                     }

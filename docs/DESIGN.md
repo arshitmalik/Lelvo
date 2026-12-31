@@ -104,5 +104,9 @@ Logo files to hand out are in `design/logo/`, each as SVG and a 1024 PNG:
 shows as its logo. It needs `resvg` (`brew install resvg`), because Quick Look and ImageMagick drop transparency or
 gradients.
 
+People can choose another icon on iPhone (Settings → App icon): Violet (the default), Midnight, Black and Light. The
+script draws them too, as `AppIcon-<name>` in the iOS asset catalog. A new one needs its name in the script, in
+`AppIconChoice` and in `project.yml`.
+
 In the apps, use `Brand` colours only for the mark and the big moments (launch, end of setup, backup complete).
 Everyday controls use the accent.

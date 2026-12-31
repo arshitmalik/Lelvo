@@ -70,6 +70,26 @@ final class SettingsPersistTests: XCTestCase {
     }
 
     /// Test plan 5.14: a Memories setting survives a relaunch.
+    func testAppIconCanBeChosenAndPutBack() {
+        let app = launch(reset: true)
+        openSettings(app)
+        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'App icon'")).firstMatch
+        for _ in 0..<8 where !row.isHittable { app.swipeUp() }
+        row.tap()
+        XCTAssertTrue(app.navigationBars["App icon"].waitForExistence(timeout: 5))
+        for name in ["Black", "Violet"] {
+            app.buttons[name].tap()
+            // iOS says "You have changed the icon" itself, in the app or as SpringBoard.
+            for owner in [app, XCUIApplication(bundleIdentifier: "com.apple.springboard")] {
+                let ok = owner.alerts.buttons["OK"]
+                if ok.waitForExistence(timeout: 3) { ok.tap(); break }
+            }
+            let selected = NSPredicate(format: "isSelected == true")
+            expectation(for: selected, evaluatedWith: app.buttons[name])
+            waitForExpectations(timeout: 10)
+        }
+    }
+
     func testMemoriesSettingSurvivesRelaunch() {
         func trips(_ app: XCUIApplication) -> XCUIElement {
             openSettings(app)

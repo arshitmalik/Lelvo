@@ -469,6 +469,7 @@ Use the biggest real library you have, or a seeded one (see Automation). Polishe
 | 10.14 | Light / dark / system                    | All main tabs                                                 | ☑ sim | ☐   | ☐   | Claude | 7 screens light + dark |
 | 10.15 | Dynamic Type largest (iOS)               | No clipped critical buttons                                   | ◐ sim | —   | —   | Claude | After I16 fix: intro + sign-in reachable at largest size, Continue on screen. Country code shows +…; tabs at that size not walked yet |
 | 10.16 | VoiceOver / TalkBack basics              | Tabs, Back up, viewer close labelled                          | ☐   | ☐   | ☐   |        |       |
+| 10.17 | App icon                                | Each icon shows on the Home Screen in light, dark and tinted; survives an update | ☐   | n/a | ☐   |        |       |
 
 ---
 
