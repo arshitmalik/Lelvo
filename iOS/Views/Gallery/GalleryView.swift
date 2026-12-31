@@ -261,6 +261,7 @@ struct GalleryView: View {
         }
         .onAppear { model.setGrouping(grouping) }
         .sheet(item: $share) { ActivityView(items: $0.urls).presentationDetents([.medium, .large]) }
+        .fullScreenCover(item: $collage) { request in CollageView(request) { collage = nil } }
         .alert(item: $alert) { a in Alert(title: Text(a.title), message: Text(a.message)) }
         .task(id: filter?.title) {
             guard case .album(let title, _, let cloudKey, let albumId)? = filter else { removableAlbum = nil; return }
@@ -703,6 +704,9 @@ struct GalleryView: View {
                     Label("Add to Album", systemImage: "rectangle.stack.badge.plus")
                 }
                 .disabled(chosen.isEmpty)
+                if CollageRequest.photos(in: chosen).count >= 2 {
+                    Button { collage = CollageRequest(chosen) } label: { Label("Make Collage", systemImage: "rectangle.3.group") }
+                }
                 if chosen.contains(where: { !$0.isVideo }) {
                     Button {
                         busyTask?.cancel()
@@ -764,6 +768,7 @@ struct GalleryView: View {
         .accessibilityLabel("More")
     }
 
+    @State private var collage: CollageRequest?
     @State private var showPlusPaywall = false
     /// Google Photos: confirm, then device auth, then hide.
     @State private var pendingMoveToLocked: [GalleryEntry]?

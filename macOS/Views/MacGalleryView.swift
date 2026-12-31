@@ -37,6 +37,7 @@ struct MacGalleryView: View {
     /// The items the Delete choice (Remove from This Mac or Delete Everywhere) is open for.
     @State private var confirmDelete: [GalleryEntry] = []
     @State private var addingToAlbum: [GalleryEntry] = []
+    @State private var collage: CollageRequest?
     @State private var sharingEntries: [GalleryEntry] = []
     @State private var pendingRemoveFromPhone: [GalleryEntry] = []
     @State private var showPlusPaywall = false
@@ -189,6 +190,7 @@ struct MacGalleryView: View {
                 : "\(entries.count) shared photos"
             CreateShareLinkSheet(entries: entries, defaultTitle: defaultTitle)
         }
+        .sheet(item: $collage) { request in CollageView(request) { collage = nil }.frame(minWidth: 860, minHeight: 600) }
         .sheet(isPresented: $showJumpToDate) {
             JumpToDateSheet(datesNewestFirst: flat.compactMap(\.date)) { fraction in
                 jumpToFraction(fraction)
@@ -583,6 +585,9 @@ struct MacGalleryView: View {
                                       symbol: "icloud.and.arrow.up") { Task { await MacActions.backUp(actions.notBackedUp, toast: toast) } })
         }
         items.append(GridMenuItem(title: "Add to Album…", symbol: "rectangle.stack.badge.plus") { addingToAlbum = group })
+        if CollageRequest.photos(in: group).count >= 2 {
+            items.append(GridMenuItem(title: "Make Collage…", symbol: "rectangle.3.group") { collage = CollageRequest(group) })
+        }
         if let album = userAlbum {
             items.append(GridMenuItem(title: "Remove from Album", symbol: "rectangle.stack.badge.minus") {
                 let meta = userAlbumMeta
