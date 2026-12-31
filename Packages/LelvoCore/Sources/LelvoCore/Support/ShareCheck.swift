@@ -219,12 +219,13 @@ public enum ShareCheck {
 
     /// 10 to 15 digits written like a phone number. Dates, prices and the 13 digits under a barcode aren't.
     static func phones(_ text: String) -> [Range<Int>] {
-        matches(#"(?<![\d.,/])(?:\+\s?\d|\(\d{2,5}\)|\d)(?:[ ().-]{0,2}\d){7,14}(?![\d,/]|\.\d)"#, in: text).filter { range in
+        matches(#"(?<![\d.,/])(?:\+\s?\d|\(\d{2,5}\)|\d)(?:[ ().-]{0,2}\d){7,14}(?![\d,/:]|[ .-]\d)"#, in: text).filter { range in
             let match = string(text, range), n = digits(match).count
             if match.first == "+" { return (8...15).contains(n) }
-            guard n == 10 || n == 11 || (n == 12 && match.first != "0") else { return false }
-            // 2026-12-31 21:14 and other dates with a time.
-            return matches(#"^(?:19|20)\d{2}[ .-](?:0\d|1[0-2])[ .-]\d{2}"#, in: String(match)).isEmpty
+            // Twelve digits without a plus: India's 91 in front, or no phone number.
+            guard n == 10 || n == 11 || (n == 12 && match.hasPrefix("91")) else { return false }
+            // 2026-12-31 21:14 and 31.12.2026 21:14.
+            return matches(#"(?:19|20)\d{2}[.-]\d{2}[.-]\d{2}|\d{1,2}[.-]\d{1,2}[.-](?:19|20)\d{2}"#, in: String(match)).isEmpty
         }
     }
 
@@ -232,7 +233,7 @@ public enum ShareCheck {
 
     static func plates(_ text: String, vehicle: Bool) -> [Range<Int>] {
         // DL 3C AB 1234, KL07CD0123 and the all-India 22 BH 1234 AA.
-        let indian = matches(#"\b(?:"# + states + #")[ .-]?\d{1,2}[ .-]?[A-Z]{1,3}[ .-]?\d{3,4}\b"#, in: text) + matches(#"\b\d{2} ?BH ?\d{4} ?[A-Z]{1,2}\b"#, in: text)
+        let indian = matches(#"\b(?:"# + states + #")[ .-]?\d{1,2}[ .-]?[A-Z]{1,2}[ .-]?[A-Z]{0,2}[ .-]?\d{3,4}\b"#, in: text) + matches(#"\b\d{2} ?BH ?\d{4} ?[A-Z]{1,2}\b"#, in: text)
         guard vehicle else { return indian }
         let any = matches(#"(?<![\w-])[A-Z0-9]{1,4}(?:[ ·.-]{0,3}[A-Z0-9]{1,5}){1,3}(?![\w-])"#, in: text).filter { range in
             let match = string(text, range).filter { $0.isLetter || $0.isNumber }
