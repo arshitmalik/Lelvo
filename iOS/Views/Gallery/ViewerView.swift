@@ -81,6 +81,7 @@ struct ViewerView: View {
     @State private var deletedCloudIds: Set<String> = []
     @State private var share: ShareItems?
     @State private var showCreateShareLink = false
+    @State private var sticker: StickerRequest?
     @State private var message: GalleryAlert?
     @State private var busy = false
     @State private var confirmDelete = false
@@ -178,6 +179,7 @@ struct ViewerView: View {
                     .presentationDetents([.medium, .large])
             }
         }
+        .sheet(item: $sticker) { request in StickerView(request) { sticker = nil } }
         .sheet(isPresented: $showCreateShareLink) {
             if let current {
                 CreateShareLinkSheet(
@@ -247,6 +249,9 @@ struct ViewerView: View {
                         }
                         Button("Copy", systemImage: "doc.on.clipboard") {
                             transferTask = Task { await copyCurrent() }
+                        }
+                        if let request = StickerRequest(current) {
+                            Button("Make Sticker", systemImage: "person.crop.rectangle.badge.plus") { sticker = request }
                         }
                         if current.isCloudOnly, !alreadySaved, current.item?.isViewableFromCloud == true {
                             Divider()
@@ -826,7 +831,8 @@ struct ViewerPage: View {
                     }
                 }
             case .image(let image):
-                ZoomableImageView(image: image, entry: entry, zoomed: $zoomed, onSingleTap: onToggleChrome)
+                ZoomableImageView(image: image, entry: entry, zoomed: $zoomed, liftsSubjects: isCurrent && StickerRequest(entry) != nil,
+                                  onSingleTap: onToggleChrome)
             case .live(let live):
                 LivePhotoView(livePhoto: live, chromeHidden: chromeHidden)
                     .onTapGesture(perform: onToggleChrome)
@@ -1300,6 +1306,8 @@ struct ZoomableImageView: UIViewRepresentable {
     /// What dragging the photo out carries: touch and hold, then move it into Messages, Mail, Files or another app.
     let entry: GalleryEntry
     @Binding var zoomed: Bool
+    /// Touch and hold a person or a thing to lift it out, like in Photos. Only the photo on screen is looked at.
+    var liftsSubjects = false
     var onSingleTap: () -> Void = {}
 
     func makeCoordinator() -> Coordinator { Coordinator(zoomed: $zoomed, onSingleTap: onSingleTap) }
@@ -1336,6 +1344,8 @@ struct ZoomableImageView: UIViewRepresentable {
         let drag = UIDragInteraction(delegate: context.coordinator)
         drag.isEnabled = true
         imageView.addInteraction(drag)
+        context.coordinator.lift.attach(to: imageView)
+        context.coordinator.lift.look(at: liftsSubjects ? image : nil)
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTapped(_:)))
         doubleTap.numberOfTapsRequired = 2
         scroll.addGestureRecognizer(doubleTap)
@@ -1349,6 +1359,7 @@ struct ZoomableImageView: UIViewRepresentable {
         if context.coordinator.imageView?.image !== image { context.coordinator.imageView?.image = image }
         context.coordinator.entry = entry
         context.coordinator.onSingleTap = onSingleTap
+        context.coordinator.lift.look(at: liftsSubjects ? image : nil)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIScrollView, context: Context) -> CGSize? {
@@ -1358,10 +1369,14 @@ struct ZoomableImageView: UIViewRepresentable {
     final class Coordinator: NSObject, UIScrollViewDelegate, UIDragInteractionDelegate {
         var imageView: UIImageView?
         var entry: GalleryEntry?
+        let lift = SubjectLift()
 
         /// The file is made only when another app takes the drop (a cloud photo downloads then), not when the drag starts.
         func dragInteraction(_ interaction: UIDragInteraction, itemsForBeginning session: UIDragSession) -> [UIDragItem] {
             guard let entry, entry.item?.locked != true, !LockedFolderStore.shared.hidesFromTimeline(entry) else { return [] }
+            // Touch and hold lifts the person or thing under the finger, and that can be dragged out too. Beside it, the
+            // whole photo.
+            if let imageView, lift.hasSubject(at: session.location(in: imageView), in: imageView.bounds.size) { return [] }
             // Only the latest drag's file is kept; the one before was dropped already.
             HandOffFiles.shared.replace(.drag, with: [])
             let name = Self.filename(for: entry)

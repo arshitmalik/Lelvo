@@ -326,6 +326,9 @@ Use the biggest real library you have, or a seeded one (see Automation). Polishe
 | 4.2  | Close gesture               | Swipe down / back                                 | ☑ sim | ☐   | ☐   | Auto | Auto 11-17: testOpenViewerSwipeAndClose (sim; device check still Shahil) |
 | 4.3  | Details sheet               | Swipe up / info: date, place, camera, size, where | ☑ sim | ☐   | ☐   | Auto | Auto 11-17: testViewerInfo (sim; device check still Shahil) |
 | 4.4  | Zoom + double-tap           | Sharp when zoomed                                 | ☑ sim demo | ☐   | ☐   | Claude | Double tap zooms, again zooms out (ViewerTests) |
+| 4.4b | Lift a subject out          | On this iPhone's photos: touch and hold a person, a pet or a thing → glow and Apple's menu; drag it into Messages. Beside it, the whole photo drags | ☐   | —   | —   |        |       |
+| 4.4c | Make Sticker                | ••• (Mac: right-click) → Make Sticker; tap people on and off, outline on and off; Copy → paste in a chat keeps the clear background; Save; Share | ☐   | —   | ☐   |        |       |
+| 4.4d | Sticker where nothing stands out | A photo of the sea says so; no Make Sticker for videos and cloud-only photos | ☐   | —   | ☐   |        |       |
 | 4.5  | Screen copy then original   | Soft then sharp load for cloud                    | ◐ sim | ☐   | ☐   | Claude | Cloud-only photos open (0.01 s, cached). None in the QA library is big enough to have a screen copy; check a big cloud photo on device |
 | 4.6  | Share original              | Shared file opens elsewhere                       | ☑ sim | ☐   | ☐   | Auto | Auto 11-17: testViewerShareOriginal (sim; device check still Shahil) |
 | 4.7  | Save to phone               | Lands in Photos / gallery with date               | ☑ sim | ☐   | ☐   | Auto | Auto 11-17: testViewerSaveAnswers (demo) + real round trip 1.19: bytes and date equal (sim; device check still Shahil) |

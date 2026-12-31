@@ -4,6 +4,10 @@ What's new in Lelvo for iPhone, Mac and Android, newest first. Get Lelvo on the
 [App Store](https://apps.apple.com/app/lelvo-photo-backup/id6831005023) for iPhone, or download Mac and Android builds
 from [GitHub Releases](https://github.com/shahil-kv/Lelvo/releases).
 
+## Unreleased
+
+- **Stickers from your photos (iPhone, iPad & Mac):** touch and hold a person, a pet or a thing in a photo to lift it out, like in Photos. Or choose **Make Sticker** to cut them out with a white outline, pick who is on it, then copy, save or share it. Everything happens on your device.
+
 ## 1.5.8, 2026-12-26
 
 - **Faster startup, calmer sync & Apple Silicon Mac builds (Mac & iPhone):** removes duplicate relink work on app launch, defers background Search indexing by 4 seconds so cold launches stay responsive, adds idle backoff to Google Drive foreground polling, caps grid video preloads to avoid competing with tapped photos and videos, and ships Apple Silicon (`arm64`) Mac builds at half the download size.

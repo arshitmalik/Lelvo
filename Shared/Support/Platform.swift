@@ -4,6 +4,17 @@ import UniformTypeIdentifiers
 #if canImport(UIKit)
 import UIKit
 typealias PlatformImage = UIImage
+
+extension UIImage {
+    /// The pixels the way the photo is shown.
+    var uprightCGImage: CGImage? {
+        if imageOrientation == .up { return cgImage }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let pixels = CGSize(width: size.width * scale, height: size.height * scale)
+        return UIGraphicsImageRenderer(size: pixels, format: format).image { _ in draw(in: CGRect(origin: .zero, size: pixels)) }.cgImage
+    }
+}
 #else
 import AppKit
 import IOKit.ps
@@ -194,6 +205,8 @@ extension NSImage {
         var rect = CGRect(origin: .zero, size: size)
         return cgImage(forProposedRect: &rect, context: nil, hints: nil)
     }
+
+    var uprightCGImage: CGImage? { cgImageValue }
 
     func jpegData(compressionQuality: CGFloat) -> Data? {
         guard let cg = cgImageValue else { return nil }

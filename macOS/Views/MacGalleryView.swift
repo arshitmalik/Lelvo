@@ -37,6 +37,7 @@ struct MacGalleryView: View {
     /// The items the Delete choice (Remove from This Mac or Delete Everywhere) is open for.
     @State private var confirmDelete: [GalleryEntry] = []
     @State private var addingToAlbum: [GalleryEntry] = []
+    @State private var sticker: StickerRequest?
     @State private var sharingEntries: [GalleryEntry] = []
     @State private var pendingRemoveFromPhone: [GalleryEntry] = []
     @State private var showPlusPaywall = false
@@ -189,6 +190,7 @@ struct MacGalleryView: View {
                 : "\(entries.count) shared photos"
             CreateShareLinkSheet(entries: entries, defaultTitle: defaultTitle)
         }
+        .sheet(item: $sticker) { request in StickerView(request) { sticker = nil }.frame(minWidth: 620, minHeight: 640) }
         .sheet(isPresented: $showJumpToDate) {
             JumpToDateSheet(datesNewestFirst: flat.compactMap(\.date)) { fraction in
                 jumpToFraction(fraction)
@@ -583,6 +585,9 @@ struct MacGalleryView: View {
                                       symbol: "icloud.and.arrow.up") { Task { await MacActions.backUp(actions.notBackedUp, toast: toast) } })
         }
         items.append(GridMenuItem(title: "Add to Album…", symbol: "rectangle.stack.badge.plus") { addingToAlbum = group })
+        if group.count == 1, let request = StickerRequest(entry) {
+            items.append(GridMenuItem(title: "Make Sticker…", symbol: "person.crop.rectangle.badge.plus") { sticker = request })
+        }
         if let album = userAlbum {
             items.append(GridMenuItem(title: "Remove from Album", symbol: "rectangle.stack.badge.minus") {
                 let meta = userAlbumMeta
