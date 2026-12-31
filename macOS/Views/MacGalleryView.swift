@@ -37,6 +37,8 @@ struct MacGalleryView: View {
     /// The items the Delete choice (Remove from This Mac or Delete Everywhere) is open for.
     @State private var confirmDelete: [GalleryEntry] = []
     @State private var addingToAlbum: [GalleryEntry] = []
+    /// Open in Check Before Sharing.
+    @State private var checking: GalleryEntry?
     @State private var sharingEntries: [GalleryEntry] = []
     @State private var pendingRemoveFromPhone: [GalleryEntry] = []
     @State private var showPlusPaywall = false
@@ -189,6 +191,7 @@ struct MacGalleryView: View {
                 : "\(entries.count) shared photos"
             CreateShareLinkSheet(entries: entries, defaultTitle: defaultTitle)
         }
+        .sheet(item: $checking) { entry in ShareCheckView(entry) { checking = nil }.frame(minWidth: 620, minHeight: 640) }
         .sheet(isPresented: $showJumpToDate) {
             JumpToDateSheet(datesNewestFirst: flat.compactMap(\.date)) { fraction in
                 jumpToFraction(fraction)
@@ -491,6 +494,7 @@ struct MacGalleryView: View {
                     }
                     Menu {
                         if targets.count == 1, let single = targets.first, !single.isVideo {
+                            Button("Check Before Sharing…", systemImage: "eye.slash") { checking = single }
                             Button("Share Without Location & Info…", systemImage: "location.slash") {
                                 Task { await MacActions.safeShare(single, toast: toast) }
                             }
@@ -555,6 +559,9 @@ struct MacGalleryView: View {
             return items
         }
         items.append(GridMenuItem(title: "Share…", symbol: "square.and.arrow.up") { Task { await MacActions.share(group, toast: toast) } })
+        if group.count == 1, !entry.isVideo {
+            items.append(GridMenuItem(title: "Check Before Sharing…", symbol: "eye.slash") { checking = entry })
+        }
         if PlusStore.offered && PlusReleaseFlags.encryptedSharing,
            StorageCapabilities.forKind(AppEnvironment.shared.library.location?.kind ?? .telegram).supportsPublicShareLinks
             || GoogleSignIn.isSignedIn {

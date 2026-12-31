@@ -80,6 +80,8 @@ struct ViewerView: View {
     @State private var deletedDeviceIds: Set<String> = []
     @State private var deletedCloudIds: Set<String> = []
     @State private var share: ShareItems?
+    /// Open in Check Before Sharing.
+    @State private var checking: GalleryEntry?
     @State private var showCreateShareLink = false
     @State private var message: GalleryAlert?
     @State private var busy = false
@@ -187,6 +189,7 @@ struct ViewerView: View {
             }
         }
         .sheet(item: $share) { ActivityView(items: $0.urls, onComplete: $0.cleanup).presentationDetents([.medium, .large]) }
+        .fullScreenCover(item: $checking) { entry in ShareCheckView(entry) { checking = nil } }
         .alert(item: $message) { a in Alert(title: Text(a.title), message: Text(a.message)) }
     }
 
@@ -234,6 +237,7 @@ struct ViewerView: View {
                     Menu {
                         Button("Info", systemImage: "info.circle") { showInfo = true }
                         if !current.isVideo {
+                            Button("Check Before Sharing", systemImage: "eye.slash") { checking = current }
                             Button("Share without location & info", systemImage: "location.slash") {
                                 transferTask = Task { await shareCurrent(stripLocation: true) }
                             }
