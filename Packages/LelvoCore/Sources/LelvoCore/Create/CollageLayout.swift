@@ -1,0 +1,219 @@
+import Foundation
+
+extension Collage {
+    static let gap = 14.0
+    static let margin = 22.0
+
+    // MARK: - Tiles
+
+    /// The canvas cut in two again and again until every photo has a piece. The cuts follow the photos' own shapes, so
+    /// little of them is lost.
+    private indirect enum Cut {
+        case photo(Int)
+        case sideBySide(Cut, Cut)
+        case stacked(Cut, Cut)
+
+        /// The shape this part would like to have.
+        func aspect(_ photos: [Photo]) -> Double {
+            switch self {
+            case .photo(let i): return photos[i].aspect
+            case .sideBySide(let a, let b): return a.aspect(photos) + b.aspect(photos)
+            case .stacked(let a, let b): return 1 / (1 / a.aspect(photos) + 1 / b.aspect(photos))
+            }
+        }
+
+        func place(in rect: CGRect, photos: [Photo], into frames: inout [CGRect]) {
+            switch self {
+            case .photo(let i):
+                frames[i] = rect
+            case .sideBySide(let a, let b):
+                let share = a.aspect(photos) / (a.aspect(photos) + b.aspect(photos))
+                let width = (rect.width - gap) * share
+                a.place(in: CGRect(x: rect.minX, y: rect.minY, width: width, height: rect.height), photos: photos, into: &frames)
+                b.place(in: CGRect(x: rect.minX + width + gap, y: rect.minY, width: rect.width - gap - width, height: rect.height),
+                        photos: photos, into: &frames)
+            case .stacked(let a, let b):
+                let share = (1 / a.aspect(photos)) / (1 / a.aspect(photos) + 1 / b.aspect(photos))
+                let height = (rect.height - gap) * share
+                a.place(in: CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: height), photos: photos, into: &frames)
+                b.place(in: CGRect(x: rect.minX, y: rect.minY + height + gap, width: rect.width, height: rect.height - gap - height),
+                        photos: photos, into: &frames)
+            }
+        }
+    }
+
+    private static func randomCut(_ order: ArraySlice<Int>, dice: inout CollageDice) -> Cut {
+        guard order.count > 1 else { return .photo(order.first ?? 0) }
+        let at = order.startIndex + 1 + dice.below(order.count - 1)
+        let a = randomCut(order[order.startIndex..<at], dice: &dice), b = randomCut(order[at...], dice: &dice)
+        return dice.unit() < 0.5 ? .sideBySide(a, b) : .stacked(a, b)
+    }
+
+    static func tiles(_ photos: [Photo], canvas: CGSize, variant: Int) -> [Piece] {
+        guard !photos.isEmpty else { return [] }
+        let area = CGRect(x: margin, y: margin, width: canvas.width - 2 * margin, height: canvas.height - 2 * margin)
+        let good = arrangements(photos, in: area)
+        let frames = good[((variant % good.count) + good.count) % good.count]
+        return photos.indices.map { i in
+            Piece(id: photos[i].id, style: .tiles, frame: frames[i], crop: crop(photos[i], to: frames[i]), angle: 0)
+        }
+    }
+
+    /// The best arrangements, best first. A few hundred are tried; the ones that differ and come close to the best stay.
+    static func arrangements(_ photos: [Photo], in area: CGRect, tries: Int = 500, keep: Int = 12) -> [[CGRect]] {
+        guard photos.count > 1 else { return [[area]] }
+        var dice = CollageDice(photos.count)
+        var found: [String: (cost: Double, frames: [CGRect])] = [:]
+        for attempt in 0..<tries {
+            var order = Array(photos.indices)
+            // Half of them keep the photos in the order they were taken, to be read like a story.
+            if attempt % 2 == 1 {
+                for i in stride(from: order.count - 1, to: 0, by: -1) { order.swapAt(i, dice.below(i + 1)) }
+            }
+            var frames = [CGRect](repeating: .zero, count: photos.count)
+            randomCut(order[...], dice: &dice).place(in: area, photos: photos, into: &frames)
+            guard frames.allSatisfy({ $0.width >= 60 && $0.height >= 60 }) else { continue }
+            let key = frames.map { "\(Int($0.minX / 40)),\(Int($0.minY / 40)),\(Int($0.width / 40))" }.joined(separator: ";")
+            let cost = cost(of: frames, photos: photos, area: area)
+            if let known = found[key], known.cost <= cost { continue }
+            found[key] = (cost, frames)
+        }
+        let ranked = found.sorted { ($0.value.cost, $0.key) < ($1.value.cost, $1.key) }.map(\.value)
+        guard let best = ranked.first else { return [grid(photos.count, in: area)] }
+        return ranked.prefix(keep).filter { $0.cost <= best.cost + 0.12 }.map(\.frames)
+    }
+
+    /// What is wrong with an arrangement: photos that lose much, faces that are cut, tiles that are tiny or very narrow,
+    /// and a weak photo in the biggest tile.
+    static func cost(of frames: [CGRect], photos: [Photo], area: CGRect) -> Double {
+        let n = Double(frames.count)
+        var total = 0.0
+        for (frame, photo) in zip(frames, photos) {
+            let shown = crop(photo, to: frame)
+            total += 1 - shown.width * shown.height
+            if let focus = photo.focus, focus.width * focus.height > 0 {
+                let kept = shown.intersection(focus)
+                let part = kept.isNull ? 0 : kept.width * kept.height / (focus.width * focus.height)
+                total += 3 * (1 - part)
+            }
+            let share = frame.width * frame.height / (area.width * area.height) * n
+            total += 1.5 * max(0, 0.5 - share)
+            let aspect = frame.width / frame.height
+            if aspect > 2.2 || aspect < 0.45 { total += 0.6 }
+        }
+        let sizes = frames.map { $0.width * $0.height }
+        if let big = sizes.indices.max(by: { sizes[$0] < sizes[$1] }), let top = photos.map(value).max(), value(photos[big]) < top {
+            total += 0.3
+        }
+        // One photo should lead when there are enough of them.
+        if frames.count >= 4, let most = sizes.max(), let least = sizes.min(), most < least * 1.4 { total += 0.3 }
+        return total / n
+    }
+
+    /// Plain rows, for when no arrangement was good enough (a panorama among many photos).
+    static func grid(_ count: Int, in area: CGRect) -> [CGRect] {
+        let columns = max(1, Int(Double(count).squareRoot().rounded(.up)))
+        let rows = (count + columns - 1) / columns
+        let height = (area.height - gap * Double(rows - 1)) / Double(rows)
+        return (0..<count).map { i in
+            let row = i / columns
+            let inRow = row == rows - 1 ? count - row * columns : columns
+            let width = (area.width - gap * Double(inRow - 1)) / Double(inRow)
+            return CGRect(x: area.minX + Double(i % columns) * (width + gap), y: area.minY + Double(row) * (height + gap), width: width, height: height)
+        }
+    }
+
+    /// The biggest part of the photo with the frame's shape, around the faces.
+    static func crop(_ photo: Photo, to frame: CGRect) -> CGRect {
+        let wanted = frame.width / frame.height
+        var size = CGSize(width: 1, height: 1)
+        if photo.aspect > wanted { size.width = wanted / photo.aspect } else { size.height = photo.aspect / wanted }
+        let focus = photo.focus ?? CGRect(x: 0.5, y: 0.5, width: 0, height: 0)
+        var x = focus.midX - size.width / 2, y = focus.midY - size.height / 2
+        // Bigger than what fits: heads matter more than feet.
+        if focus.height > size.height { y = focus.minY - 0.03 }
+        x = min(max(0, x), 1 - size.width)
+        y = min(max(0, y), 1 - size.height)
+        return CGRect(x: x, y: y, width: size.width, height: size.height)
+    }
+
+    // MARK: - Prints
+
+    /// Whole photos, a little turned and a little over each other, the biggest at the back.
+    static func prints(_ photos: [Photo], canvas: CGSize, variant: Int) -> [Piece] {
+        guard !photos.isEmpty else { return [] }
+        let inset = 0.07 * min(canvas.width, canvas.height)
+        let area = CGRect(origin: .zero, size: canvas).insetBy(dx: inset, dy: inset)
+        let good = arrangements(photos, in: area)
+        let cells = good[((variant % good.count) + good.count) % good.count]
+        var dice = CollageDice(1000 + variant)
+        let pieces = photos.indices.map { i -> Piece in
+            let cell = cells[i], aspect = photos[i].aspect
+            // A little bigger than its place, so the prints touch.
+            let grow = photos.count == 1 ? 0.92 : 1.06
+            let width = min(cell.width, cell.height * aspect) * grow, height = width / aspect
+            let lean = dice.between(1.5, 5) * (i % 2 == variant % 2 ? 1 : -1)
+            let x = cell.midX + dice.between(-0.03, 0.03) * cell.width, y = cell.midY + dice.between(-0.03, 0.03) * cell.height
+            return Piece(id: photos[i].id, style: .prints, frame: CGRect(x: x - width / 2, y: y - height / 2, width: width, height: height),
+                         crop: CGRect(x: 0, y: 0, width: 1, height: 1), angle: lean * .pi / 180)
+        }
+        return pieces.enumerated().sorted { a, b in
+            let sizes = (a.element.frame.width * a.element.frame.height, b.element.frame.width * b.element.frame.height)
+            return sizes.0 != sizes.1 ? sizes.0 > sizes.1 : a.offset < b.offset
+        }.map(\.element)
+    }
+
+    // MARK: - Cutouts
+
+    static let maximumCutouts = 7
+
+    /// Everyone together: subjects from different photos in one or two rows, as big as they fit. People are scaled by
+    /// their faces, so somebody photographed from far away stands beside a close-up at the same size.
+    static func cutouts(_ photos: [Photo], canvas: CGSize, variant: Int) -> [Piece] {
+        var chosen = photos.filter { $0.subject != nil }
+        guard !chosen.isEmpty else { return prints(photos, canvas: canvas, variant: variant) }
+        if chosen.count > maximumCutouts {
+            let best = Set(chosen.sorted { value($0) != value($1) ? value($0) > value($1) : $0.id < $1.id }.prefix(maximumCutouts).map(\.id))
+            chosen = chosen.filter { best.contains($0.id) }
+        }
+        var dice = CollageDice(2000 + variant)
+        if variant != 0 { for i in stride(from: chosen.count - 1, to: 0, by: -1) { chosen.swapAt(i, dice.below(i + 1)) } }
+
+        // Sizes before fitting: every face as tall as the others; things without a face as tall as the average person.
+        let faces = chosen.map { p -> Double? in
+            guard let face = p.faceHeight, let subject = p.subject, face > 0.02 else { return nil }
+            return subject.height / face
+        }
+        let known = faces.compactMap { $0 }
+        let typical = known.isEmpty ? 1 : known.reduce(0, +) / Double(known.count)
+        // A close-up next to a full figure: limited, or one of them would be tiny.
+        let heights = faces.map { min(max(($0 ?? typical) / typical, 0.7), 1.35) }
+        let shapes = chosen.map { p -> Double in p.subject!.width * p.aspect / p.subject!.height }
+
+        let twoRows = chosen.count > 3 && canvas.height >= canvas.width * 0.95
+        let back = twoRows ? Array(0..<chosen.count / 2) : []
+        let front = Array(back.count..<chosen.count)
+        var pieces: [Piece] = []
+        func row(_ members: [Int], bottom: Double, tallest: Double, wide: Double) {
+            guard !members.isEmpty else { return }
+            let overlap = members.count > 1 ? 0.12 : 0
+            // Width at a height of 1, minus what neighbours cover.
+            let natural = members.map { heights[$0] * shapes[$0] }
+            let total = natural.reduce(0, +) - zip(natural, natural.dropFirst()).reduce(0) { $0 + min($1.0, $1.1) * overlap }
+            let top = members.map { heights[$0] }.max() ?? 1
+            let scale = min(wide / total, tallest / top)
+            var x = canvas.width / 2 - total * scale / 2
+            for (n, i) in members.enumerated() {
+                let width = natural[n] * scale, height = heights[i] * scale, subject = chosen[i].subject!
+                // A subject cut by the photo's own edge stands on the edge of the collage; a whole one gets some air.
+                let lift = subject.maxY >= 0.97 ? 0 : 0.03 * canvas.height
+                pieces.append(Piece(id: chosen[i].id, style: .cutouts, frame: CGRect(x: x, y: bottom - lift - height, width: width, height: height),
+                                    crop: subject, angle: 0))
+                if n + 1 < members.count { x += width - min(natural[n], natural[n + 1]) * scale * overlap }
+            }
+        }
+        row(back, bottom: canvas.height * 0.62, tallest: canvas.height * 0.54, wide: canvas.width * 0.92)
+        row(front, bottom: canvas.height, tallest: canvas.height * (twoRows ? 0.6 : 0.86), wide: canvas.width * 0.96)
+        return pieces
+    }
+}
