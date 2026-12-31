@@ -206,8 +206,12 @@ extension Collage {
         let chosen = photos.filter(\.canBeCutOut)
         guard chosen.count >= 2 else { return prints(photos, canvas: canvas, variant: variant) }
         let areAllPeople = chosen.allSatisfy { ($0.faceHeight ?? 0) > 0.02 }
-        return areAllPeople && chosen.count <= 7 && variant % 2 == 0 ? together(chosen, canvas: canvas, variant: variant)
-            : stickers(chosen, canvas: canvas, variant: variant)
+        if areAllPeople, chosen.count <= 7, variant % 2 == 0 {
+            let group = together(chosen, canvas: canvas, variant: variant)
+            // Two people side by side would leave most of a tall collage empty.
+            if let top = group.map(\.frame.minY).min(), top < 0.52 * canvas.height { return group }
+        }
+        return stickers(chosen, canvas: canvas, variant: variant)
     }
 
     /// Cutouts all over the collage, each as big as its place allows, a little turned.
@@ -221,11 +225,12 @@ extension Collage {
         var dice = CollageDice(4000 + variant)
         let pieces = photos.indices.map { i -> Piece in
             let cell = cells[i]
-            let width = min(cell.width, cell.height * shapes[i].aspect) * 1.1
+            let width = min(cell.width, cell.height * shapes[i].aspect) * 1.06
             let angle = dice.between(2, 7) * (i % 2 == variant % 2 ? 1 : -1) * .pi / 180
             return laid(photos[i], .cutouts, crop: photos[i].subject!, width: width, middle: CGPoint(x: cell.midX, y: cell.midY), angle: angle, canvas: canvas)
         }
-        return bigFirst(pieces)
+        // The lower one lies on top: a head is at the top of a cutout, and nobody's head is covered by what is above it.
+        return pieces.enumerated().sorted { ($0.element.frame.midY, $0.offset) < ($1.element.frame.midY, $1.offset) }.map(\.element)
     }
 
     private static func bigFirst(_ pieces: [Piece]) -> [Piece] {
@@ -249,8 +254,9 @@ extension Collage {
         let heights = tall.map { min(max($0 / typical, 0.7), 1.35) }
         let shapes = chosen.map { p -> Double in p.subject!.width * p.aspect / p.subject!.height }
 
-        // One to three rows, whichever makes the people biggest. A row stands half a person higher than the one in front.
-        let overlap = 0.12, step = 0.5, top = heights.max() ?? 1
+        // Two stand side by side, more in up to three rows, whichever makes them biggest. A row stands half a person higher
+        // than the one in front.
+        let overlap = 0.2, step = 0.5, top = heights.max() ?? 1
         let natural = chosen.indices.map { heights[$0] * shapes[$0] }
         func split(_ rows: Int) -> [[Int]] {
             var out: [[Int]] = [], next = 0
@@ -269,7 +275,7 @@ extension Collage {
         func scale(_ rows: [[Int]]) -> Double {
             min(0.9 * canvas.height / (top * (1 + step * Double(rows.count - 1))), 0.95 * canvas.width / (rows.map(length).max() ?? 1))
         }
-        let rows = (1...min(3, chosen.count)).map(split).max { scale($0) < scale($1) } ?? [Array(chosen.indices)]
+        let rows = (1...min(3, max(1, chosen.count - 1))).map(split).max { scale($0) < scale($1) } ?? [Array(chosen.indices)]
         let size = scale(rows)
         var pieces: [Piece] = []
         for (r, row) in rows.enumerated() {
