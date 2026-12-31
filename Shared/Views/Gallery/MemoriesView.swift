@@ -363,6 +363,7 @@ struct MemoryStoryView: View {
     @State private var settleID = 0
     @State private var settling = false
     @State private var closing = false
+    @State private var collage: CollageRequest?
     private static let seconds: Double = 4
     private static let tick: Double = 1.0 / 30
     /// The black gap between two memories while one slides over the other.
@@ -444,6 +445,11 @@ struct MemoryStoryView: View {
         // cover then slid that veil off on its own, so a second black sheet followed the photo.
         .background(Color.black.opacity(veil).ignoresSafeArea())
         .presentationBackground { Color.black.opacity(veil) }
+        #if os(iOS)
+        .fullScreenCover(item: $collage) { request in CollageView(request) { collage = nil } }
+        #else
+        .sheet(item: $collage) { request in CollageView(request) { collage = nil }.frame(minWidth: 860, minHeight: 600) }
+        #endif
         .task(id: "\(card.id)-\(index)-\(cardIndex)") { await preload() }
         .task { await play() }
         .onChange(of: index) { _, _ in
@@ -511,6 +517,15 @@ struct MemoryStoryView: View {
                     }
                 }
                 Spacer(minLength: 8)
+                if active, photos.count >= 2 {
+                    Button { collage = CollageRequest(photos) } label: {
+                        Image(systemName: "rectangle.3.group")
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .help("Make Collage")
+                    .accessibilityLabel("Make Collage")
+                }
                 if active {
                     Button { paused.toggle() } label: {
                         Image(systemName: paused ? "play.fill" : "pause.fill")
@@ -667,7 +682,7 @@ struct MemoryStoryView: View {
     private func play() async {
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: UInt64(Self.tick * 1_000_000_000))
-            guard !paused, !holding, !settling, fullLoaded.contains(cacheKey(card, index)) || failed.contains(cacheKey(card, index)) else { continue }
+            guard !paused, !holding, !settling, collage == nil, fullLoaded.contains(cacheKey(card, index)) || failed.contains(cacheKey(card, index)) else { continue }
             clock.elapsed += Self.tick
             if clock.elapsed >= Self.seconds { move(1) }
         }
@@ -811,7 +826,7 @@ struct MemoryStoryView: View {
 
     /// Screen-sized from the photo on this device; a cloud photo loads its screen copy (`d`) when present, else
     /// its full displayed file (`e`/`o`), falling back to the thumbnail only if the download fails.
-    private static func image(for entry: GalleryEntry, maxPixel: CGFloat, priority: Int = 32) async -> PlatformImage? {
+    static func image(for entry: GalleryEntry, maxPixel: CGFloat, priority: Int = 32) async -> PlatformImage? {
         let env = AppEnvironment.shared
         if let asset = entry.asset {
             let size = CGSize(width: maxPixel, height: maxPixel)
