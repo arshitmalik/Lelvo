@@ -362,6 +362,11 @@ Use the biggest real library you have, or a seeded one (see Automation). Polishe
 | 5.11 | 30-day cleanup                | Item past retention removed (debug retention OK) | ☑ sim demo | ☐   | ☐   | Claude | 20 s debug retention: Recently Deleted 0 items after relaunch (AlbumTrashTests) |
 | 5.12 | Memories cards                | On this day / recent / trips                     | ☑ sim | ☐   | ☐   | Auto | Auto 11-17: testMemoriesSeeAllAndShowAllPhotos (sim; device check still Shahil) |
 | 5.13 | Memories story player         | Plays; dismiss (X / swipe) clears cover          | ☑ sim | ☐   | ☐   | Auto | Auto 11-17: testMemoryPlaysAndItsButtonsAnswer (sim; device check still Shahil) |
+| 5.13b | Collage from a memory        | Collage button; arrives finished; story waits, goes on after Cancel | ☐   | —   | ☐   |        |       |
+| 5.13c | Collage from a selection     | 2+ photos → More → Make Collage; styles, shapes, background, Shuffle, swap two, take one out | ☐   | —   | ☐   |        |       |
+| 5.13d | Collage of people            | No face cut in Tiles; Cutouts offered when two photos have somebody in front | ☐   | —   | ☐   |        |       |
+| 5.13e | Collage saved and shared     | One new photo in Photos, sharp, today's date, no place; share sheet gets a JPEG | ☐   | —   | ☐   |        |       |
+| 5.13f | Collage with cloud photos, offline | Photos that can't load are left out, the rest makes a collage | ☐   | —   | ☐   |        |       |
 | 5.14 | Memories settings             | Toggles stick after relaunch                     | ☑ sim demo | ☐   | ☐   | Claude | Trips toggle kept after relaunch (SettingsPersistTests) |
 | 5.15 | Map with places               | Pins/clusters; tap → items                       | ☑ sim | ☐   | ☐   | Auto | Auto 11-17: testMapOpensAndAPinOpensItsPhotos (sim; device check still Shahil) |
 | 5.16 | Map light + dark              | Readable both                                    | ☑ sim demo | ☐   | ☐   | Claude | Dark map: place names, pins and counts readable (screenshot 11-19) |
