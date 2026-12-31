@@ -4,19 +4,62 @@ import CoreImage.CIFilterBuiltins
 import Foundation
 import Vision
 
-/// Cuts the people or things in front out of a photo with Apple's Vision, on this device, and makes stickers of them.
-enum SubjectCutout {
+/// The people and things in front in one photo, each one apart, found with Apple's Vision on this device.
+final class SubjectCutout: @unchecked Sendable {
     private static let context = CIContext(options: [.cacheIntermediates: false])
+
+    let image: CGImage
+    /// Everyone and everything found.
+    let all: IndexSet
+    /// The biggest one and those at least a fifth as big: not the bird in the sky behind.
+    let main: IndexSet
+    private let handler: VNImageRequestHandler
+    private let found: VNInstanceMaskObservation
+    /// Which one each point of a small copy of the photo belongs to, 0 for the background.
+    private let labels: (width: Int, height: Int, of: [UInt8])
+    private let lock = NSLock()
+
+    /// Nil when nothing stands out.
+    init?(_ image: CGImage) {
+        let request = VNGenerateForegroundInstanceMaskRequest()
+        handler = VNImageRequestHandler(cgImage: image)
+        guard (try? handler.perform([request])) != nil, let found = request.results?.first, !found.allInstances.isEmpty else { return nil }
+        self.image = image
+        self.found = found
+        all = found.allInstances
+        labels = Self.labels(of: found.instanceMask)
+        var sizes = [Int](repeating: 0, count: 256)
+        for label in labels.of { sizes[Int(label)] += 1 }
+        let biggest = found.allInstances.map { sizes[$0] }.max() ?? 0
+        main = found.allInstances.filteredIndexSet { sizes[$0] * 5 >= biggest }
+    }
 
     /// The people or things in front, without the rest of the photo, and where they are in it. Nil when nothing stands
     /// out, or when it fills the whole photo.
     static func cut(from image: CGImage) -> (CGImage, CGRect)? {
-        let request = VNGenerateForegroundInstanceMaskRequest()
-        let handler = VNImageRequestHandler(cgImage: image)
-        guard (try? handler.perform([request])) != nil, let found = request.results?.first else { return nil }
-        let instances = mainInstances(of: found)
-        guard !instances.isEmpty, let mask = try? found.generateScaledMaskForImage(forInstances: instances, from: handler) else { return nil }
-        guard let box = extent(of: mask), box.width < 0.98 || box.height < 0.98, box.width * box.height > 0.03 else { return nil }
+        guard let subjects = SubjectCutout(image), let (cut, box) = subjects.cut(subjects.main) else { return nil }
+        return (box.width < 0.98 || box.height < 0.98) && box.width * box.height > 0.03 ? (cut, box) : nil
+    }
+
+    /// The one at a point (0…1 from the top left corner), or right beside it: a finger is wider than a cat's tail.
+    func one(at point: CGPoint) -> Int? {
+        guard labels.width > 0, labels.height > 0 else { return nil }
+        let x = Int(point.x * CGFloat(labels.width)), y = Int(point.y * CGFloat(labels.height))
+        let reach = max(labels.width, labels.height) / 40
+        var nearest: (label: Int, distance: Int)?
+        for dy in -reach...reach {
+            for dx in -reach...reach where (0..<labels.width).contains(x + dx) && (0..<labels.height).contains(y + dy) {
+                let label = Int(labels.of[(y + dy) * labels.width + x + dx]), distance = dx * dx + dy * dy
+                if label > 0, distance < nearest?.distance ?? .max { nearest = (label, distance) }
+            }
+        }
+        return nearest?.label
+    }
+
+    /// These ones together, trimmed to their edges, and where they are in the photo (0…1 from the top left corner).
+    func cut(_ ones: IndexSet) -> (CGImage, CGRect)? {
+        guard !ones.isEmpty, let mask = lock.withLock({ try? found.generateScaledMaskForImage(forInstances: ones, from: handler) }),
+              let box = Self.extent(of: mask) else { return nil }
         let photo = CIImage(cgImage: image)
         let blend = CIFilter(name: "CIBlendWithMask", parameters: [
             kCIInputImageKey: photo, kCIInputBackgroundImageKey: CIImage.empty(), kCIInputMaskImageKey: CIImage(cvPixelBuffer: mask)
@@ -24,24 +67,21 @@ enum SubjectCutout {
         let w = photo.extent.width, h = photo.extent.height
         let part = CGRect(x: box.minX * w, y: (1 - box.maxY) * h, width: box.width * w, height: box.height * h).integral.intersection(photo.extent)
         guard let out = blend?.outputImage,
-              let cut = context.createCGImage(out, from: part, format: .RGBA8, colorSpace: image.colorSpace ?? CGColorSpaceCreateDeviceRGB()) else { return nil }
+              let cut = Self.context.createCGImage(out, from: part, format: .RGBA8, colorSpace: image.colorSpace ?? CGColorSpaceCreateDeviceRGB()) else { return nil }
         return (cut, box)
     }
 
-    /// The biggest one and those at least a fifth as big: not the bird in the sky behind.
-    private static func mainInstances(of found: VNInstanceMaskObservation) -> IndexSet {
-        let mask = found.instanceMask
+    private static func labels(of mask: CVPixelBuffer) -> (Int, Int, [UInt8]) {
         CVPixelBufferLockBaseAddress(mask, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(mask, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(mask), CVPixelBufferGetPixelFormatType(mask) == kCVPixelFormatType_OneComponent8 else { return found.allInstances }
-        var sizes = [Int](repeating: 0, count: 256)
-        let row = CVPixelBufferGetBytesPerRow(mask)
-        for y in 0..<CVPixelBufferGetHeight(mask) {
-            let line = base.advanced(by: y * row).assumingMemoryBound(to: UInt8.self)
-            for x in 0..<CVPixelBufferGetWidth(mask) { sizes[Int(line[x])] += 1 }
+        guard let base = CVPixelBufferGetBaseAddress(mask), CVPixelBufferGetPixelFormatType(mask) == kCVPixelFormatType_OneComponent8 else { return (0, 0, []) }
+        let width = CVPixelBufferGetWidth(mask), height = CVPixelBufferGetHeight(mask), row = CVPixelBufferGetBytesPerRow(mask)
+        var out: [UInt8] = []
+        out.reserveCapacity(width * height)
+        for y in 0..<height {
+            out.append(contentsOf: UnsafeBufferPointer(start: base.advanced(by: y * row).assumingMemoryBound(to: UInt8.self), count: width))
         }
-        let biggest = found.allInstances.map { sizes[$0] }.max() ?? 0
-        return found.allInstances.filteredIndexSet { sizes[$0] * 5 >= biggest }
+        return (width, height, out)
     }
 
     /// The box around everything in the mask, 0…1 from the top left corner.
