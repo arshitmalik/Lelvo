@@ -15,13 +15,14 @@ func save(_ image: CGImage, _ name: String) {
     CGImageDestinationAddImage(d, image, [kCGImageDestinationLossyCompressionQuality: 0.86] as CFDictionary)
     CGImageDestinationFinalize(d)
 }
+setvbuf(stdout, nil, _IONBF, 0)
 try? FileManager.default.createDirectory(atPath: "out", withIntermediateDirectories: true)
 
 /// name, photos (file, things), what to draw
 struct Job { let name: String; let files: [String]; let things: [String]; let views: [(Collage.Style, Collage.Shape, Int, Int)] }
 let lines = try String(contentsOfFile: "jobs.txt", encoding: .utf8).split(separator: "\n").filter { !$0.hasPrefix("#") }
 for line in lines {
-    let f = line.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+    let f = line.split(separator: "|", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
     let name = f[0], files = f[1].split(separator: ",").map(String.init), things = f[2].split(separator: ",").map(String.init)
     var photos: [Collage.Photo] = [], colours: [Collage.Colour] = [], images: [String: CGImage] = [:], cutouts: [String: CGImage] = [:]
     for (i, file) in files.enumerated() {

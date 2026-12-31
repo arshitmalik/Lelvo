@@ -3,21 +3,27 @@ on:
   push:
     branches: [collage-lab]
 permissions:
-  contents: read
+  contents: write
 jobs:
   draw:
     runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/cache@v5
+        with:
+          path: Lab/.build
+          key: lab-${{ github.sha }}
+          restore-keys: lab-
       - run: sw_vers -productVersion; swift --version
       - name: Draw
         run: |
           cp Shared/Services/Create/*.swift Lab/Sources/Lab/
           cd Lab; swift build -c release 2>&1 | grep -E "error|warning: .*Create|Compiling Lab|Build" | tail -60 | cut -c1-300
           .build/release/Lab
-      - uses: actions/upload-artifact@v7
+      - name: Keep the pictures in this fork
         if: ${{ !cancelled() }}
-        with:
-          name: collages
-          path: Lab/out
+        run: |
+          cd Lab/out; git init -q -b lab-out; git add -A
+          git -c user.name=arshitmalik -c user.email=251551253+arshitmalik@users.noreply.github.com commit -qm "Test collages"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" lab-out
