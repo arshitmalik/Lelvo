@@ -71,6 +71,25 @@ public enum TakeoutImportStep {
         return .upload
     }
 
+    /// The status a catalogue pass gives a row, or nil to leave it. `leftOut` rows are settled as skipped, so their zip
+    /// can finish, and come back when the user includes them. An upload that already started goes on.
+    public static func planned(status: ImportStatus, uploadStarted: Bool, waiting: Bool, leftOut: Bool) -> ImportStatus? {
+        let next: ImportStatus
+        switch status {
+        case .done, .duplicate, .uploading:
+            return nil
+        case .pending, .waitingForDetails, .failed, .skipped:
+            if leftOut, !uploadStarted {
+                next = .skipped
+            } else if waiting {
+                next = .waitingForDetails
+            } else {
+                next = status == .failed ? .failed : .pending
+            }
+        }
+        return next == status ? nil : next
+    }
+
     /// One lane while a phone backup is running, so the backup is never stuck behind the import. Both lanes otherwise.
     /// The two slots themselves still belong to `BackupEngine`.
     public static func laneCount(backupRunning: Bool) -> Int {

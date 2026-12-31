@@ -251,7 +251,8 @@ extension LibraryStore {
 }
 
 extension TakeoutPlannedItem {
-    fileprivate var sourceIds: Set<String> {
+    /// Every zip or folder that holds one of its files.
+    public var sourceIds: Set<String> {
         var ids: Set<String> = [primary.sourceId]
         if let id = pairedVideo?.sourceId { ids.insert(id) }
         if let id = edited?.sourceId { ids.insert(id) }

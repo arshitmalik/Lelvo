@@ -39,6 +39,25 @@ import Foundation
         #expect(Set(p.entryKeys.values) == [p.items[0].key])
     }
 
+    @Test func aPhotoInGooglesTrashIsPlannedAndMarked() {
+        let trashed = TakeoutSidecar(takenAt: Date(timeIntervalSince1970: 1), trashed: true)
+        let p = plan([entry("Trash/IMG_1.jpg"), entry("Photos from 2019/IMG_2.jpg", crc: 2)],
+                     sidecars: ["Trash/IMG_1.jpg.json": trashed, "Photos from 2019/IMG_2.jpg.json": taken(1)])
+        #expect(p.items.map(\.inTrash) == [true, nil])
+    }
+
+    /// The same file deleted once and still in the library, or in an album: it must not be left out.
+    @Test func oneCopyOutsideTheTrashKeepsThePhoto() {
+        let trashed = TakeoutSidecar(takenAt: Date(timeIntervalSince1970: 1), trashed: true)
+        let p = plan([entry("Trash/IMG_1.jpg"), entry("Photos from 2019/IMG_1.jpg")],
+                     sidecars: ["Trash/IMG_1.jpg.json": trashed, "Photos from 2019/IMG_1.jpg.json": taken(1)])
+        #expect(p.items.map(\.inTrash) == [nil])
+    }
+
+    @Test func aPhotoWithoutAJSONFileIsNeverTakenForTrash() {
+        #expect(plan([entry("Trash/IMG_1.jpg")], allFilesAdded: true).items.map(\.inTrash) == [nil])
+    }
+
     @Test func sameNameDifferentContentStaysTwoItems() {
         let p = plan([entry("Photos from 2019/IMG_1.jpg", crc: 1), entry("Photos from 2020/IMG_1.jpg", crc: 2)])
         #expect(p.items.count == 2)

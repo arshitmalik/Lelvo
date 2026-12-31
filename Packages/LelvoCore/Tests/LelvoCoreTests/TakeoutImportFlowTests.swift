@@ -38,6 +38,37 @@ import Testing
         #expect(TakeoutImportStep.laneCount(backupRunning: false) == 2)
     }
 
+    private func planned(_ status: ImportStatus, uploadStarted: Bool = false, waiting: Bool = false,
+                         leftOut: Bool = false) -> ImportStatus? {
+        TakeoutImportStep.planned(status: status, uploadStarted: uploadStarted, waiting: waiting, leftOut: leftOut)
+    }
+
+    @Test func leftOutRowsAreSettledAndComeBackWhenIncluded() {
+        for status in [ImportStatus.pending, .waitingForDetails, .failed] {
+            #expect(planned(status, leftOut: true) == .skipped)
+            #expect(planned(status, waiting: true, leftOut: true) == .skipped)
+        }
+        #expect(planned(.skipped, leftOut: true) == nil)
+        #expect(planned(.skipped) == .pending)
+        #expect(planned(.skipped, waiting: true) == .waitingForDetails)
+    }
+
+    @Test func leavingOutNeverStopsAnUploadOrChangesASettledRow() {
+        #expect(planned(.failed, uploadStarted: true, leftOut: true) == nil)
+        for status in [ImportStatus.uploading, .done, .duplicate] {
+            #expect(planned(status, leftOut: true) == nil)
+            #expect(planned(status, waiting: true) == nil)
+        }
+    }
+
+    @Test func rowsWaitForTheirDateAsBefore() {
+        #expect(planned(.pending) == nil)
+        #expect(planned(.failed) == nil)
+        #expect(planned(.pending, waiting: true) == .waitingForDetails)
+        #expect(planned(.failed, waiting: true) == .waitingForDetails)
+        #expect(planned(.waitingForDetails) == .pending)
+    }
+
     @Test func failedRowsKeepTheRunOpen() {
         #expect(TakeoutImportStep.openCount([.failed: 2, .done: 3]) == 2)
         #expect(TakeoutImportStep.openCount([.pending: 1, .uploading: 1, .waitingForDetails: 1, .failed: 1]) == 4)

@@ -39,6 +39,8 @@ public struct TakeoutPlannedItem: Sendable, Equatable, Codable {
     /// File names uploaded as their own items because this original was already in the library. Send stores them;
     /// a later catalogue does not know the hashes, so a rebuild has to keep the list, the same way it keeps `dateUsed`.
     public var uploadedSeparately: [String]? = nil
+    /// Every JSON file Google wrote for it says it was in the trash. One copy outside the trash is enough to keep it.
+    public var inTrash: Bool? = nil
 }
 
 /// Albums and favourite for an item imported in an earlier run (an album copy that came in a later zip).
@@ -144,7 +146,8 @@ public enum TakeoutPlanner {
             for copy in all { plan.entryKeys[copy] = key }
 
             let titles = Set(all.compactMap { albums[folderKey(TakeoutMatcher.split($0.entry.path).dir)] }).sorted()
-            let sidecar = own.lazy.compactMap { sidecarFinder.find(forMediaPath: $0.entry.path) }.first
+            let ownSidecars = own.compactMap { sidecarFinder.find(forMediaPath: $0.entry.path) }
+            let sidecar = ownSidecars.first
                 ?? (edit ?? []).lazy.compactMap { sidecarFinder.find(forMediaPath: $0.entry.path) }.first
 
             if alreadyImportedKeys.contains(key) {
@@ -165,7 +168,8 @@ public enum TakeoutPlanner {
                 key: key, kind: isVideo ? .video : (video != nil ? .livePhoto : .photo), primary: primary,
                 pairedVideo: video?.first, edited: edit?.first,
                 copies: Array(own.dropFirst()) + (video?.dropFirst() ?? []) + (edit?.dropFirst() ?? []),
-                albums: titles, sidecar: sidecar, dateSource: dateSource))
+                albums: titles, sidecar: sidecar, dateSource: dateSource,
+                inTrash: !ownSidecars.isEmpty && ownSidecars.allSatisfy { $0.trashed == true } ? true : nil))
         }
         return plan
     }

@@ -15,6 +15,7 @@ struct TakeoutImportView: View {
     @State private var deleteID: String?
     @State private var deleteNotMedia: [String] = []
     @State private var deleteSeparate: [String] = []
+    @State private var deleteTrash = 0
     @State private var confirmingCancel = false
     @State private var fixtureLoading = false
 
@@ -72,6 +73,7 @@ struct TakeoutImportView: View {
             mainActionSection
             if step == .finished, !model.importedIds.isEmpty { showImportedSection }
             if step != .empty { filesSection }
+            if showsTrash { trashSection }
             if showsAllFiles { allFilesSection }
             if showsNeedALook { needALookSection }
         }
@@ -140,11 +142,9 @@ struct TakeoutImportView: View {
     private var isImporting: Bool { step == .importing }
     private var isCataloguing: Bool { step == .reading }
 
-    /// Items in the plan, and how many of them are settled (imported, already in the library or skipped).
-    private var total: Int { importer.counts.values.reduce(0, +) }
-    private var settled: Int {
-        (importer.counts[.done] ?? 0) + (importer.counts[.duplicate] ?? 0) + (importer.counts[.skipped] ?? 0)
-    }
+    /// Items to import, and how many of them are settled (imported or already in the library).
+    private var total: Int { importer.counts.values.reduce(0, +) - (importer.counts[.skipped] ?? 0) }
+    private var settled: Int { (importer.counts[.done] ?? 0) + (importer.counts[.duplicate] ?? 0) }
 
     private var spaceIsShort: Bool {
         if case .ready(let needed, let free) = importer.state { return needed > free }
@@ -169,7 +169,15 @@ struct TakeoutImportView: View {
         return model.waiting > 0 || model.sources.contains(where: \.finished)
     }
 
-    private var needALookCount: Int { model.failed.count + model.undated.count + model.notImported.count }
+    /// Only while the photos can still be brought in: not during an import, and not once their zip is gone.
+    private var showsTrash: Bool {
+        guard model.trash > 0 else { return false }
+        return step == .ready || step == .resumable || step == .finished
+    }
+
+    private var needALookCount: Int {
+        model.failed.count + model.undated.count + model.notImported.count + model.leftOut.count
+    }
     /// Before the import starts, the summary already names files that aren't photos or videos.
     private var showsNeedALook: Bool {
         guard needALookCount > 0 else { return false }
@@ -388,6 +396,9 @@ struct TakeoutImportView: View {
         var text = imported == 1
             ? "1 photo or video is in \(StorageWords.current.yourLibrary)."
             : "\(imported.formatted()) photos and videos are in \(StorageWords.current.yourLibrary)."
+        if !model.leftOut.isEmpty {
+            text += " \(model.leftOut.count.formatted()) from Google's trash \(model.leftOut.count == 1 ? "was" : "were") left out."
+        }
         if model.already > 0 {
             text += " \(model.already.formatted()) \(model.already == 1 ? "was" : "were") already there."
         }
@@ -555,10 +566,22 @@ struct TakeoutImportView: View {
         }
     }
 
+    private var trashSection: some View {
+        Section {
+            Toggle("Include photos from Google's trash", isOn: Binding(
+                get: { importer.includesTrash },
+                set: { on in Task { await includeTrash(on) } }))
+        } footer: {
+            Text(model.trash == 1
+                 ? "1 photo or video was in the trash in Google Photos. It's left out unless you turn this on."
+                 : "\(model.trash.formatted()) photos and videos were in the trash in Google Photos. They're left out unless you turn this on.")
+        }
+    }
+
     private var needALookSection: some View {
         Section {
             NavigationLink {
-                TakeoutNeedALookView(failed: model.failed, undated: model.undated, notImported: model.notImported,
+                TakeoutNeedALookView(failed: model.failed, undated: model.undated, leftOut: model.leftOut, notImported: model.notImported,
                                      canRetry: !model.failed.isEmpty) {
                     importer.start()
                 }
@@ -599,6 +622,12 @@ struct TakeoutImportView: View {
     /// The question, then every entry in this zip that was not imported as part of a photo or video.
     private var deleteMessage: String {
         var lines = ["Every photo and video in it is in \(StorageWords.current.yourLibrary)."]
+        if deleteTrash > 0 {
+            lines = [deleteTrash == 1
+                     ? "1 photo or video from Google's trash was not imported."
+                     : "\(deleteTrash.formatted()) photos and videos from Google's trash were not imported.",
+                     "Every other photo and video in it is in \(StorageWords.current.yourLibrary)."]
+        }
         if !deleteNotMedia.isEmpty {
             lines.append("")
             lines.append("Not a photo or video:")
@@ -666,10 +695,21 @@ struct TakeoutImportView: View {
         }
     }
 
+    private func includeTrash(_ on: Bool) async {
+        do {
+            try await importer.setIncludesTrash(on)
+            reload()
+        } catch {
+            deleteError = error.localizedDescription
+        }
+    }
+
     private func prepareDelete(_ source: TakeoutImportModel.SourceRow) {
         let id = source.id
         Task {
+            let store = AppEnvironment.shared.store
             let leftover = await Task.detached { TakeoutImportLists.leftovers(sourceId: id) }.value
+            deleteTrash = await Task.detached { TakeoutImportLists.leftInTrash(sourceId: id, in: store) }.value
             deleteNotMedia = leftover.notMedia
             deleteSeparate = leftover.separate
             deleteID = id
@@ -709,6 +749,7 @@ struct TakeoutImportView: View {
 private struct TakeoutNeedALookView: View {
     var failed: [String]
     var undated: [String]
+    var leftOut: [String]
     var notImported: [String]
     var canRetry: Bool
     var retry: () -> Void
@@ -738,6 +779,15 @@ private struct TakeoutNeedALookView: View {
                     Text("No date from Google")
                 } footer: {
                     Text("These are dated from the file, or from the zip if the file has no date.")
+                }
+            }
+            if !leftOut.isEmpty {
+                Section {
+                    ForEach(Array(leftOut.enumerated()), id: \.offset) { _, name in Text(name) }
+                } header: {
+                    Text("In Google's trash")
+                } footer: {
+                    Text("These weren't imported.")
                 }
             }
             if !notImported.isEmpty {
@@ -779,6 +829,10 @@ private final class TakeoutImportModel: ObservableObject {
     @Published private(set) var failed: [String] = []
     @Published private(set) var undated: [String] = []
     @Published private(set) var notImported: [String] = []
+    /// Names left out because they were in Google's trash.
+    @Published private(set) var leftOut: [String] = []
+    /// How many from Google's trash the user can still include or leave out.
+    @Published private(set) var trash = 0
     @Published private(set) var loaded = false
     /// The newest imported photos, for the strip under the progress.
     @Published private(set) var recent: [RecentThumb] = []
@@ -811,6 +865,8 @@ private final class TakeoutImportModel: ObservableObject {
             failed = snapshot.failed
             undated = snapshot.undated
             notImported = snapshot.notImported
+            leftOut = snapshot.leftOut
+            trash = snapshot.trash
             importedIds = snapshot.importedIds
             loaded = true
             await loadRecent(snapshot.recentIds, generation: generation)
@@ -849,6 +905,8 @@ private final class TakeoutImportModel: ObservableObject {
         var failed: [String]
         var undated: [String]
         var notImported: [String]
+        var leftOut: [String]
+        var trash: Int
         var recentIds: [String]
         var importedIds: Set<String>
     }
@@ -878,10 +936,16 @@ private final class TakeoutImportModel: ObservableObject {
             return SourceRow(id: record.id, name: record.name, status: status, kind: record.kind,
                              bytes: record.size, finished: finished && !cataloguing && !missing)
         }
+        let included = items.filter { $0.1 != .skipped }
+        let known = Set(records.map(\.id))
+        let canInclude = items.filter { item, status, itemId in
+            item.inTrash == true && itemId == nil && status != .done && status != .duplicate
+                && item.sourceIds.isSubset(of: known)
+        }
         return Snapshot(
             sources: sources,
-            photos: items.filter { $0.0.kind != .video }.count,
-            videos: items.filter { $0.0.kind == .video }.count,
+            photos: included.filter { $0.0.kind != .video }.count,
+            videos: included.filter { $0.0.kind == .video }.count,
             already: counts[.duplicate] ?? 0,
             notMedia: notMedia,
             waiting: counts[.waitingForDetails] ?? 0,
@@ -890,6 +954,8 @@ private final class TakeoutImportModel: ObservableObject {
             failed: lists.failed,
             undated: lists.undated,
             notImported: lists.notMedia,
+            leftOut: lists.leftOut,
+            trash: canInclude.count,
             recentIds: (try? store.recentImportedItemIds(limit: 6)) ?? [],
             importedIds: Set((try? store.recentImportedItemIds(limit: Int.max)) ?? []))
     }
@@ -911,6 +977,8 @@ enum TakeoutFixture {
             }
             try jpeg.write(to: folder.appendingPathComponent("IMG_0001.jpg"))
             try Data(Self.sidecar.utf8).write(to: folder.appendingPathComponent("IMG_0001.jpg.json"))
+            try jpeg.write(to: folder.appendingPathComponent("IMG_0002.jpg"))
+            try Data(Self.trashedSidecar.utf8).write(to: folder.appendingPathComponent("IMG_0002.jpg.json"))
             try Data("Not a photo or video.\n".utf8).write(to: folder.appendingPathComponent("notes.txt"))
         } catch let error as ImportFailure {
             throw error
@@ -925,6 +993,7 @@ enum TakeoutFixture {
         + "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAA//aAAgBAQABPxA="
 
     private static let sidecar = #"{"title":"IMG_0001.jpg","photoTakenTime":{"timestamp":"1562257320"}}"#
+    private static let trashedSidecar = #"{"title":"IMG_0002.jpg","photoTakenTime":{"timestamp":"1562257380"},"trashed":true}"#
 }
 #endif
 

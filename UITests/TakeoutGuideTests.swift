@@ -70,6 +70,22 @@ final class TakeoutGuideTests: XCTestCase {
         shot("import-dark-actions")
     }
 
+    /// The sample has one photo that was in Google's trash. It is left out until the switch is turned on.
+    func testTrashedPhotosAreLeftOutUntilIncluded() {
+        openGuide("Google Photos", title: "Google Photos")
+        openImport()
+        let toggle = app.switches["Include photos from Google's trash"].firstMatch
+        for _ in 0..<6 where !(toggle.exists && toggle.isHittable) { app.swipeUp() }
+        XCTAssertTrue(toggle.waitForExistence(timeout: 10), "The switch should show when the export has trashed photos")
+        XCTAssertEqual(toggle.value as? String, "0")
+        shot("import-trash-left-out")
+        // Tap the switch itself: a tap in the middle of the row lands on its label.
+        (toggle.switches.firstMatch.exists ? toggle.switches.firstMatch : toggle).tap()
+        let on = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "1"), object: toggle)
+        XCTAssertEqual(XCTWaiter.wait(for: [on], timeout: 5), .completed, "The switch should turn on")
+        shot("import-trash-included")
+    }
+
     private func openGuide(_ label: String, title: String) {
         // Tools has one Import row; it opens a list of sources.
         for _ in 0..<4 { app.swipeDown() }

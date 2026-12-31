@@ -21,6 +21,17 @@ import Foundation
         #expect(s.title == "IMG_1234.jpg")
     }
 
+    @Test func trashedIsReadOnlyWhenGoogleSaysSo() throws {
+        #expect(try #require(sidecar(full)).trashed == nil)
+        #expect(try #require(sidecar(#"{"title":"a.jpg","trashed":false}"#)).trashed == nil)
+        #expect(try #require(sidecar(#"{"title":"a.jpg","trashed":true}"#)).trashed == true)
+    }
+
+    @Test func aPlanSavedByAnOlderVersionStillOpens() throws {
+        let old = Data(#"{"title":"a.jpg","favorite":true}"#.utf8)
+        #expect(try JSONDecoder().decode(TakeoutSidecar.self, from: old) == TakeoutSidecar(title: "a.jpg", favorite: true))
+    }
+
     @Test func zeroGeoIsNoPlace() throws {
         let s = try #require(sidecar("""
         {"title":"a.jpg","photoTakenTime":{"timestamp":"1"},

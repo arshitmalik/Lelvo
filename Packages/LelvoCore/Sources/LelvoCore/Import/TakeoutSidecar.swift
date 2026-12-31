@@ -9,15 +9,18 @@ public struct TakeoutSidecar: Equatable, Sendable, Codable {
     public var longitude: Double?
     public var altitude: Double?
     public var favorite: Bool
+    /// It was in Google's trash when the export was made. Optional, so an import planned by an older version still opens.
+    public var trashed: Bool?
 
     public init(title: String? = nil, takenAt: Date? = nil, latitude: Double? = nil, longitude: Double? = nil,
-                altitude: Double? = nil, favorite: Bool = false) {
+                altitude: Double? = nil, favorite: Bool = false, trashed: Bool? = nil) {
         self.title = title
         self.takenAt = takenAt
         self.latitude = latitude
         self.longitude = longitude
         self.altitude = altitude
         self.favorite = favorite
+        self.trashed = trashed
     }
 
     public static func parse(_ data: Data) -> TakeoutSidecar? {
@@ -33,7 +36,8 @@ public struct TakeoutSidecar: Equatable, Sendable, Codable {
         return TakeoutSidecar(title: raw.title, takenAt: takenAt,
                               latitude: place?.latitude, longitude: place?.longitude,
                               altitude: place.flatMap { $0.altitude },
-                              favorite: raw.favorited ?? false)
+                              favorite: raw.favorited ?? false,
+                              trashed: raw.trashed == true ? true : nil)
     }
 
     private struct Raw: Decodable {
@@ -43,6 +47,7 @@ public struct TakeoutSidecar: Equatable, Sendable, Codable {
         var geoData: Geo?
         var geoDataExif: Geo?
         var favorited: Bool?
+        var trashed: Bool?
     }
 
     struct Time: Decodable {

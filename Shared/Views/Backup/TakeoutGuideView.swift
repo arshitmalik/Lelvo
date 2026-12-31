@@ -71,6 +71,7 @@ struct TakeoutGuideView: View {
         return [
             "Photos saved in Google's \"Storage saver\" quality are smaller copies, so they won't match the originals on this \(Device.name) and can appear twice.",
             "For some edited photos Google only exports the edit. Whatever Google gives is imported.",
+            "Photos in Google's trash are left out unless you include them.",
             "Pixel motion photos import as a still for now.",
             "A Live Photo split across two zips imports as two items.",
         ]

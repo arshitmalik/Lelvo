@@ -20,10 +20,16 @@ private enum TakeoutImportMemory {
     static let allFilesKey = "takeoutAllFilesAdded"
     static let notMediaKey = "takeoutNotMediaCount"
     static let notesKey = "takeoutNotedNames"
+    static let includesTrashKey = "takeoutIncludesTrash"
 
     static var allFilesAdded: Bool {
         get { UserDefaults.standard.bool(forKey: allFilesKey) }
         set { UserDefaults.standard.set(newValue, forKey: allFilesKey) }
+    }
+
+    static var includesTrash: Bool {
+        get { UserDefaults.standard.bool(forKey: includesTrashKey) }
+        set { UserDefaults.standard.set(newValue, forKey: includesTrashKey) }
     }
 
     static var notMedia: Int {
@@ -52,15 +58,23 @@ enum TakeoutImportLists {
                 sorted(Array(Set(notes.filter(\.separate).map(\.name)))))
     }
 
-    static func results(in store: LibraryStore) -> (failed: [String], undated: [String], notMedia: [String], photos: Int, videos: Int) {
+    /// Photos and videos of this zip that stay out because they were in Google's trash.
+    static func leftInTrash(sourceId: String, in store: LibraryStore) -> Int {
+        ((try? store.importItems(status: .skipped)) ?? []).filter { $0.0.sourceIds.contains(sourceId) }.count
+    }
+
+    static func results(in store: LibraryStore) -> (failed: [String], undated: [String], notMedia: [String], leftOut: [String],
+                                                       photos: Int, videos: Int) {
         let rows = (try? store.importItems(status: nil)) ?? []
         var failed: [String] = []
         var undated: [String] = []
+        var leftOut: [String] = []
         var photos = 0
         var videos = 0
         for (item, status, _) in rows {
             let name = ImportPaths.fileName(item.primary.entry.path)
             if status == .failed { failed.append(name) }
+            if status == .skipped { leftOut.append(name) }
             if status == .done {
                 if item.kind == .video { videos += 1 } else { photos += 1 }
                 // dateSource is only the plan. A photo dated from the file is not on this list.
@@ -69,7 +83,7 @@ enum TakeoutImportLists {
         }
         // A zip read twice notes its files twice; each name is listed once.
         let notMedia = Array(Set(TakeoutImportMemory.notes.filter { !$0.separate }.map(\.name)))
-        return (sorted(failed), sorted(undated), sorted(notMedia), photos, videos)
+        return (sorted(failed), sorted(undated), sorted(notMedia), sorted(leftOut), photos, videos)
     }
 
     private static func sorted(_ names: [String]) -> [String] {
@@ -186,6 +200,8 @@ final class TakeoutImporter: ObservableObject {
     @Published private(set) var notMedia: Int = 0
     /// The user said every zip is here. Waiting photos can then use the date stored on the zip entry.
     @Published private(set) var allFilesAdded = false
+    /// Photos that were in Google's trash are left out unless the user turns this on.
+    @Published private(set) var includesTrash = false
     /// Why the import is waiting or stopped, in the same words backup uses for Wi-Fi.
     @Published private(set) var message: String?
 
@@ -259,6 +275,17 @@ final class TakeoutImporter: ObservableObject {
         }
     }
 
+    /// Leaves out or brings back the photos from Google's trash. The zips were already read, so only the index changes.
+    func setIncludesTrash(_ on: Bool) async throws {
+        guard !isClearing, state != .importing, state != .cataloguing else {
+            throw ImportFailure("Pause the import before changing this.")
+        }
+        TakeoutImportMemory.includesTrash = on
+        includesTrash = on
+        try await Task.detached { try self.updatePlannedStatuses() }.value
+        await settle()
+    }
+
     /// Removes one finished zip. The screen asks first; this never runs on its own, and it refuses while any
     /// photo or video from that zip is still open. The file goes through the security-scoped bookmark the user granted.
     func deleteSource(id: String) async throws {
@@ -287,11 +314,13 @@ final class TakeoutImporter: ObservableObject {
         let store = env.store
         try await Task.detached { try store.clearImport() }.value
         TakeoutImportMemory.allFilesAdded = false
+        TakeoutImportMemory.includesTrash = false
         TakeoutImportMemory.notMedia = 0
         TakeoutImportMemory.notes = []
         counts = [:]
         notMedia = 0
         allFilesAdded = false
+        includesTrash = false
         message = nil
         state = .idle
     }
@@ -328,6 +357,7 @@ final class TakeoutImporter: ObservableObject {
             self.counts = snap.counts
             self.notMedia = snap.notMedia
             self.allFilesAdded = TakeoutImportMemory.allFilesAdded
+            self.includesTrash = TakeoutImportMemory.includesTrash
             if snap.noRows {
                 self.state = .idle
             } else if open == 0 {
@@ -395,14 +425,7 @@ final class TakeoutImporter: ObservableObject {
             return Self.keepingEarlierDetails(item, previous: previousByKey[item.key])
         }
         if !saving.isEmpty { try env.store.upsertPlanned(saving) }
-        let rows = try env.store.importItems(status: nil)
-        for (item, status, itemId) in rows {
-            if item.dateSource == .waiting, status == .pending || status == .failed {
-                try env.store.setImportStatus(key: item.key, status: .waitingForDetails, itemId: itemId, error: nil)
-            } else if item.dateSource != .waiting, status == .waitingForDetails {
-                try env.store.setImportStatus(key: item.key, status: .pending, itemId: itemId, error: nil)
-            }
-        }
+        try updatePlannedStatuses()
         try keepLateDetails(plan.lateDetails, previous: previous)
         // Items already uploaded aren't in `plan.items`. A Live Photo half that arrived in this zip is one of
         // those, and the delete step still has to name it.
@@ -432,6 +455,21 @@ final class TakeoutImporter: ObservableObject {
             message = nil
         }
         return CatalogOutcome(counts: counts, skipped: plan.skipped.count, state: state, message: message)
+    }
+
+    /// What each planned row is waiting for, after a catalogue or after the user changed what to leave out.
+    nonisolated private func updatePlannedStatuses() throws {
+        let known = Set(try env.store.importSources().map(\.id))
+        let includesTrash = TakeoutImportMemory.includesTrash
+        for (item, status, itemId) in try env.store.importItems(status: nil) {
+            // A photo left out of a zip that was deleted since can't be brought back from here.
+            if status == .skipped, !item.sourceIds.isSubset(of: known) { continue }
+            if let next = TakeoutImportStep.planned(status: status, uploadStarted: itemId != nil,
+                                                    waiting: item.dateSource == .waiting,
+                                                    leftOut: item.inTrash == true && !includesTrash) {
+                try env.store.setImportStatus(key: item.key, status: next, itemId: itemId, error: nil)
+            }
+        }
     }
 
     /// Replaces the notes for zips that were just read. Notes for a zip that was deleted stay, without the
@@ -467,6 +505,7 @@ final class TakeoutImporter: ObservableObject {
         var item = item
         if item.sidecar == nil, let sidecar = previous.sidecar {
             item.sidecar = sidecar
+            item.inTrash = previous.inTrash
             if sidecar.takenAt != nil { item.dateSource = .google }
         }
         if !previous.albums.isEmpty {
