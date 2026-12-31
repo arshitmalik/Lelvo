@@ -68,7 +68,9 @@ struct TakeoutGuideView: View {
                 "Keep the drive connected and Lelvo open until the import finishes. If it stops, plug the drive back in to resume.",
             ]
         }
-        return [
+        return (source == .photos ? [
+            "Still adding photos to Google Photos? Choose Export every 2 months for 1 year in Google Takeout. After the first full export, Google sends only what's new.",
+        ] : []) + [
             "Photos saved in Google's \"Storage saver\" quality are smaller copies, so they won't match the originals on this \(Device.name) and can appear twice.",
             "For some edited photos Google only exports the edit. Whatever Google gives is imported.",
             "Pixel motion photos import as a still for now.",

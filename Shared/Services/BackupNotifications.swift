@@ -93,6 +93,47 @@ enum BackupNotifications {
     }
 }
 
+/// A reminder for each export Google makes in the coming year, so new photos keep arriving in the library. Off until
+/// the person turns it on beside a finished import. Booked ahead, so it works without Lelvo running.
+enum GoogleExportReminder {
+    private static let ids = (1...6).map { "lelvo.google.export.\($0)" }
+
+    static var isOn: Bool { Prefs.defaults.bool(forKey: Prefs.Key.remindGoogleExport) }
+
+    /// Asks iOS the first time; returns whether the reminder is now on.
+    static func turnOn() async -> Bool {
+        let granted = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) ?? false
+        Prefs.defaults.set(granted, forKey: Prefs.Key.remindGoogleExport)
+        if granted { await book() }
+        return granted
+    }
+
+    static func turnOff() {
+        Prefs.defaults.set(false, forKey: Prefs.Key.remindGoogleExport)
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ids)
+    }
+
+    /// Called when an import finishes: the reminders follow the export just imported.
+    static func importFinished() async {
+        if isOn { await book() }
+    }
+
+    private static func book() async {
+        let zips = ((try? AppEnvironment.shared.store.importSources()) ?? []).filter { $0.kind == "zip" }.map(\.name)
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: ids)
+        let content = UNMutableNotificationContent()
+        content.title = "New photos in Google Photos?"
+        content.body = "Google's next export may be ready. Look for its email and import the zip. The link lasts 7 days."
+        content.threadIdentifier = "lelvo.google.export"
+        for (id, date) in zip(ids, GoogleExportSchedule.reminders(zipNames: zips, now: Date())) {
+            let when = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+            try? await center.add(UNNotificationRequest(identifier: id, content: content,
+                                                        trigger: UNCalendarNotificationTrigger(dateMatching: when, repeats: false)))
+        }
+    }
+}
+
 /// Tapping a notification opens the Backup tab.
 final class NotificationRouter: NSObject, UNUserNotificationCenterDelegate {
     static let shared = NotificationRouter()

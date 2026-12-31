@@ -1225,6 +1225,9 @@ final class TakeoutImporter: ObservableObject {
             return
         }
         await settle(epoch: epoch)
+        #if os(iOS)
+        await GoogleExportReminder.importFinished()
+        #endif
         let counts = (try? env.store.importCounts()) ?? [:]
         appLog("Import finished: \(counts[.done] ?? 0) imported, \(counts[.duplicate] ?? 0) already in the library, \(counts[.failed] ?? 0) failed")
     }

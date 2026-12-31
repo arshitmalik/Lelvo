@@ -163,6 +163,12 @@ photos and videos straight to your Telegram library. Nothing is added to the Pho
 Deselect all, then select only Google Photos, or only Drive. Send the download link by email, export once, file type
 .zip, size 2 GB. A .tgz file won't open here. Request a new export and choose .zip.
 
+**I still use Google Photos. How do I bring in new photos?**
+In Google Takeout, select only Google Photos and choose **Export every 2 months for 1 year**. The first export is
+everything; each later one holds only photos that are new or changed since. Google emails you a link that lasts about 7
+days. On iPhone, turn on **Remind me about the next export** after an import and Lelvo tells you when one is due.
+Google doesn't offer scheduled exports with its Advanced Protection Program.
+
 **My phone doesn't have room for the whole library.**
 Download the first zip and import it. When Lelvo says that zip is done, you can delete it and download the next one.
 Delete asks you to confirm, and it only appears once every photo and video in that zip is in your Telegram library.

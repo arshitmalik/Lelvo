@@ -41,6 +41,8 @@ enum Prefs {
         static let automationOfferSnoozedUntil = "automationOfferSnoozedUntil"
         static let automationOfferDismissals = "automationOfferDismissals"
         static let notifyBackups = "notifyBackups"
+        /// Remind when Google's next scheduled export is due, after a Google Photos import.
+        static let remindGoogleExport = "remindGoogleExport"
         static let nightTotals = "nightTotals"
         static let nightTotalsMorning = "nightTotalsMorning"
         static let reminderDueAt = "reminderDueAt"

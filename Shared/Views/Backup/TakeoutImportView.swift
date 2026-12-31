@@ -74,6 +74,9 @@ struct TakeoutImportView: View {
             if step != .empty { filesSection }
             if showsAllFiles { allFilesSection }
             if showsNeedALook { needALookSection }
+            #if os(iOS)
+            if step == .finished, !isFolderOnly { GoogleExportReminderSection() }
+            #endif
         }
         .platformGroupedForm()
         .navigationTitle("Import")
@@ -962,3 +965,35 @@ extension TakeoutImporter {
         }
     }
 }
+
+#if os(iOS)
+/// Shown once an import is finished: new photos keep going to Google Photos until people stop using it.
+private struct GoogleExportReminderSection: View {
+    @State private var on = GoogleExportReminder.isOn
+    @State private var denied = false
+
+    var body: some View {
+        Section {
+            Toggle("Remind me about the next export", isOn: Binding(get: { on }, set: { wanted in
+                on = wanted
+                denied = false
+                if wanted {
+                    Task {
+                        on = await GoogleExportReminder.turnOn()
+                        denied = !on
+                    }
+                } else {
+                    GoogleExportReminder.turnOff()
+                }
+            }))
+            if denied {
+                Button("Allow notifications in Settings") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                }
+            }
+        } footer: {
+            Text("Still adding photos to Google Photos? In Google Takeout, choose Export every 2 months for 1 year. Later zips hold only what's new, and Lelvo reminds you when one is due.")
+        }
+    }
+}
+#endif
