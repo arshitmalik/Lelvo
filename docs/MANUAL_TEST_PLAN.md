@@ -332,6 +332,7 @@ Use the biggest real library you have, or a seeded one (see Automation). Polishe
 | 4.8  | Favorite from viewer        | Syncs to grid                                     | ☑ sim demo | ☑ emu demo | ☐   | Claude | Heart in viewer: Favorites 0 → 1 item (ViewerTests) |
 | 4.9  | Delete from viewer          | Phone / backup / everywhere paths                 | ☑ sim | ☐   | ☐   | Auto | Auto 11-17: testViewerDeleteCancelKeepsTheItem (sim; device check still Shahil) |
 | 4.10 | Live Photo play             | Press / chip; paired motion                       | ☐   | —   | ☐   |        |       |
+| 4.10b | Android Motion Photo play  | MOTION chip on a backed-up one; no chip on others | ☐   | ☐   | ☐   |        |       |
 | 4.11 | Motion Photo play           | Chip / long press                                 | —   | ☐   | —   |        |       |
 | 4.12 | Video play / pause          | Starts without black forever                      | ☑ sim | ☐   | ☐   | Auto | Auto 11-17: testVideoControls (sim; device check still Shahil) |
 | 4.13 | Scrub + frame strip         | Seek lands near target                            | ☑ sim demo | ☐   | ☐   | Claude | Slider seek to 60% (PhotosButtons testVideoControls 11-18) |

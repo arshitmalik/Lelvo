@@ -827,6 +827,11 @@ struct ViewerPage: View {
                 }
             case .image(let image):
                 ZoomableImageView(image: image, entry: entry, zoomed: $zoomed, onSingleTap: onToggleChrome)
+                    .overlay {
+                        if isCurrent, entry.asset == nil, let item = entry.item, item.kind == .photo {
+                            MotionPhotoOverlay(item: item, chromeHidden: chromeHidden, zoomed: zoomed, originalShown: fullDetailLoaded)
+                        }
+                    }
             case .live(let live):
                 LivePhotoView(livePhoto: live, chromeHidden: chromeHidden)
                     .onTapGesture(perform: onToggleChrome)

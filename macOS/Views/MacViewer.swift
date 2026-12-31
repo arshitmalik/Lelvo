@@ -370,6 +370,8 @@ struct MacViewerPage: View {
     @State private var videoReady = false
     @State private var liveControl = LiveControl()
     @State private var showSpinner = false
+    /// The original replaced the smaller copy that was shown first.
+    @State private var originalShown = false
 
     init(entry: GalleryEntry, isCurrent: Bool, zoomed: Binding<Bool>, menu: @escaping () -> [GridMenuItem] = { [] }) {
         self.entry = entry
@@ -400,6 +402,11 @@ struct MacViewerPage: View {
                 }
             case .image(let image):
                 ZoomableImage(image: image, entry: entry, zoomed: isCurrent ? $zoomed : .constant(false), menu: menu)
+                    .overlay {
+                        if isCurrent, entry.asset == nil, let item = entry.item, item.kind == .photo {
+                            MotionPhotoOverlay(item: item, zoomed: zoomed, originalShown: originalShown)
+                        }
+                    }
             case .live(let live, _):
                 MacLivePhotoView(livePhoto: live, control: liveControl, menu: menu)
                     .overlay(alignment: .topLeading) { LiveBadge(control: liveControl).padding(16) }
@@ -655,6 +662,7 @@ struct MacViewerPage: View {
                         let url = try await env.media.displayed(for: item)
                         guard !Task.isCancelled, let full = await Self.decode(url, maxPixel: max(target.width, target.height)) else { return }
                         content = .image(full)
+                        originalShown = true
                         ViewerImageCache.shared.store(full, for: entry.id)
                     } else {
                         ViewerImageCache.shared.store(loaded.image, for: entry.id)
