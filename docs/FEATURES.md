@@ -39,6 +39,8 @@ and nowhere else.
   stores files it can't open.
 - **One timeline.** Photos on your device and in your Telegram library together, by day, month or year, with
   Collections, Memories, albums, favorites, a map and on-device search.
+- **Collages.** Turn a memory or a selection into a collage. The best shots, the layout and a matching background are
+  chosen on your device, and you can change all of it.
 - **Fast from the cloud.** Videos get a small 1080p copy made on your device, so they start in under a second. Switch
   to the 4K original at any time. Saving or sharing always gives you the original file.
 - **Automatic backup.** New photos back up in the background on iPhone, Mac and Android.

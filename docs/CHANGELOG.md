@@ -4,6 +4,10 @@ What's new in Lelvo for iPhone, Mac and Android, newest first. Get Lelvo on the
 [App Store](https://apps.apple.com/app/lelvo-photo-backup/id6831005023) for iPhone, or download Mac and Android builds
 from [GitHub Releases](https://github.com/shahil-kv/Lelvo/releases).
 
+## Unreleased
+
+- **Collages (iPhone, iPad & Mac):** select photos and choose **Make Collage**, or tap the collage button in a memory. Lelvo picks the best shots, keeps faces in view, and takes the background from the photos' own colors. Choose tiles, prints or cut-out people and things, shuffle, swap or remove photos, then save or share. Everything happens on your device.
+
 ## 1.5.8, 2026-12-26
 
 - **Faster startup, calmer sync & Apple Silicon Mac builds (Mac & iPhone):** removes duplicate relink work on app launch, defers background Search indexing by 4 seconds so cold launches stay responsive, adds idle backoff to Google Drive foreground polling, caps grid video preloads to avoid competing with tapped photos and videos, and ships Apple Silicon (`arm64`) Mac builds at half the download size.
