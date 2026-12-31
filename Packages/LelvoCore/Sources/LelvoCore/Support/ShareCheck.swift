@@ -6,6 +6,8 @@ import Foundation
 public enum ShareCheck {
     public enum Kind: String, CaseIterable, Sendable, Identifiable {
         case face, bystander, plate, card, idNumber, account, password, phone, email, address, code
+        /// Marked by hand.
+        case marked
 
         public var id: String { rawValue }
 
@@ -23,6 +25,7 @@ public enum ShareCheck {
             case .email: ("email address", "email addresses")
             case .address: ("address", "addresses")
             case .code: ("scannable code", "scannable codes")
+            case .marked: ("place you marked", "places you marked")
             }
             return "\(count) \(count == 1 ? one : many)"
         }
@@ -300,14 +303,14 @@ extension ShareCheck {
     /// reach below the line, and Vision's boxes are tight), a face by enough for hair, ears and chin.
     public static func cover(_ spot: Spot, in size: CGSize) -> [CGPoint] {
         let points = spot.corners.map { CGPoint(x: $0.x * size.width, y: $0.y * size.height) }
-        guard points.count == 4 else { return points }
+        guard points.count == 4, spot.kind != .marked else { return points }
         let middle = CGPoint(x: points.map(\.x).reduce(0, +) / 4, y: points.map(\.y).reduce(0, +) / 4)
         let across = CGVector(dx: points[1].x - points[0].x, dy: points[1].y - points[0].y)
         let down = CGVector(dx: points[3].x - points[0].x, dy: points[3].y - points[0].y)
         let width = max(hypot(across.dx, across.dy), 0.001), height = max(hypot(down.dx, down.dy), 0.001)
         let isFace = spot.kind == .face || spot.kind == .bystander
         let sides = isFace ? 1.35 : (width + 0.7 * height) / width
-        let ends = isFace ? 1.6 : 1.6
+        let ends = 1.6
         // Vision's face starts at the eyebrows: more is added above than below.
         let lift = isFace ? -0.12 : 0
         return [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map { x, y in
