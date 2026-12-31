@@ -295,7 +295,8 @@ No ads, no analytics, no crash reporting, no tracking.
 
 **Does it fill up my phone?**
 No. Thumbnails (300 MB) and viewed photos and videos (1 GB) are capped and can be changed or cleared in
-Settings → Storage. Clearing never touches your photos or your backup.
+Settings → Storage. The first part of videos you opened from Google Drive is kept too (150 MB at most), so they start
+faster next time. Clearing never touches your photos or your backup.
 
 **I used Free Up Space but my storage didn't change.**
 Removed items go to Photos → Recently Deleted for 30 days. Empty it to get the space back now.

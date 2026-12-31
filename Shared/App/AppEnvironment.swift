@@ -8,6 +8,9 @@ final class AppEnvironment: @unchecked Sendable {
     let store: LibraryStore
     let thumbnailCache: LRUDiskCache
     let originalsCache: LRUDiskCache
+    /// The first ~1 MB of Drive videos that were opened or preloaded, still encrypted. Fast versions start from it at once
+    /// next time; an original with its index at the end still waits for that.
+    let videoStarts: LRUDiskCache
     let photos = PhotoLibraryService()
     let td = TDService.shared
     let stagingDirectory: URL
@@ -173,9 +176,10 @@ final class AppEnvironment: @unchecked Sendable {
         }
         thumbnailCache = LRUDiskCache(directory: caches.appendingPathComponent("Thumbnails"), capacity: Prefs.thumbnailCacheBytes)
         originalsCache = LRUDiskCache(directory: caches.appendingPathComponent("Originals"), capacity: Prefs.mediaCacheBytes)
+        videoStarts = LRUDiskCache(directory: caches.appendingPathComponent("VideoStarts"), capacity: 150 << 20)
 
         library = LibraryService(td: td, store: store)
-        reader = MediaReader(td: td, library: library)
+        reader = MediaReader(td: td, library: library, videoStarts: videoStarts)
         uploader = CloudUploader(td: td, library: library, staging: stagingDirectory)
         engine = BackupEngine(environment: self)
         uploadPacer = TelegramUploadPacer(acquire: { [engine = engine!] in try await engine.acquireProviderSlot() },
@@ -413,6 +417,7 @@ final class AppEnvironment: @unchecked Sendable {
         dropStorageCache()
         try store.deleteAll()
         reader.forgetCaches()
+        videoStarts.clear()
         await MainActor.run {
             LockedFolderStore.shared.reloadForLibrary()
             MultiCopyService.shared.reloadForCurrentLibrary()
@@ -498,6 +503,7 @@ final class AppEnvironment: @unchecked Sendable {
         ThumbHashImages.shared.clearMemory()
         thumbnailCache.clear()
         originalsCache.clear()
+        videoStarts.clear()
         driveSessions.clearAll()
         LocalMirrorHandoff.clearAll(in: stagingDirectory)
     }
@@ -541,6 +547,7 @@ final class AppEnvironment: @unchecked Sendable {
         ThumbHashImages.shared.clearMemory()
         thumbnailCache.clear()
         originalsCache.clear()
+        videoStarts.clear()
         reader.forgetCaches()
         driveSessions.clearAll()
         LocalMirrorHandoff.clearAll(in: stagingDirectory)

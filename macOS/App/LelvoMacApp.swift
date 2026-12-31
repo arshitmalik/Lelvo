@@ -56,6 +56,7 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
         let env = AppEnvironment.shared
         env.originalsCache.flush()
         env.thumbnailCache.flush()
+        env.videoStarts.flush()
     }
 
     /// Like Photos: closing the window keeps backups (and the menu bar status) running.
@@ -166,6 +167,7 @@ struct LelvoMacApp: App {
             Task.detached(priority: .userInitiated) { await TrashSync.shared.send(); await MetaSync.shared.send() }
             env.originalsCache.flush()
             env.thumbnailCache.flush()
+            env.videoStarts.flush()
         default: break
         }
     }
