@@ -122,31 +122,26 @@ final class MediaReader: @unchecked Sendable {
             let g = headerGen[key, default: 0]
             if let existing = headerTasks[key] { return (existing, g, false) }
             let t = Task<Data, Swift.Error> {
-                // On Drive, fetch the 25-byte header and first 1 MiB sealed chunk in one HTTPS request, then seed
-                // chunk 0 in the cache so AVPlayer's 2-byte probe and initial playback need zero extra round-trips.
+                // On Drive, fetch the 25-byte header and the first ~1 MiB of sealed chunks in one HTTPS request, then seed
+                // them in the cache so AVPlayer's 2-byte probe and initial playback need zero extra round-trips.
                 if isDrive, total > Int64(CGFELayout.headerLength) {
-                    let probeEnd = min(total, Int64(CGFELayout.headerLength + (1 << 20) + CGFELayout.overhead))
-                    let raw = try await self.readStream(item, role: role, range: 0..<probeEnd, priority: 32, streaming: streaming)
+                    let raw = try await self.readStream(item, role: role, range: 0..<CGFEStart.length(cipherSize: total, chunkSize: FileCrypto.chunkSize(role: role)),
+                                                        priority: 32, streaming: streaming)
                     guard raw.count >= CGFELayout.headerLength else { throw CryptoError.truncated }
-                    let h = Data(raw.prefix(CGFELayout.headerLength))
                     if let master = self.library.keys?.master,
-                       let r = try? CGFERandomReader(header: h, cipherSize: total, master: master) {
-                        let c0 = r.layout.cipherRange(ofChunk: 0)
-                        if Int64(raw.count) >= c0.upperBound,
-                           let plain0 = try? r.decryptChunk(0, sealed: raw.subdata(in: Int(c0.lowerBound)..<Int(c0.upperBound))),
-                           self.lock.withLock({ self.headerGen[key, default: 0] == g }) {
-                            self.chunks.store(key, 0, plain0)
-                        }
+                       let start = CGFEStart(raw, cipherSize: total, master: master),
+                       self.lock.withLock({ self.headerGen[key, default: 0] == g }) {
+                        for (i, plain) in start.chunks.enumerated() { self.chunks.store(key, Int64(i), plain) }
                     }
-                    return h
+                    return Data(raw.prefix(CGFELayout.headerLength))
                 }
                 return try await self.readStream(item, role: role, range: 0..<Int64(CGFELayout.headerLength), streaming: streaming)
             }
             headerTasks[key] = t
             return (t, g, true)
         }
-        // On Drive video startup, fire chunk 1 AND the final chunk (where iPhone MOVs keep `moov`) at t=0 in parallel
-        // with chunk 0 instead of waiting 2+ s for chunk 0 first. `read()` coalesces on `readAheadTasks` automatically.
+        // On Drive video startup, fire the chunk after the start AND the final chunk (where iPhone MOVs keep `moov`) at t=0
+        // in parallel with the start instead of waiting 2+ s for it first. `read()` coalesces on `readAheadTasks`.
         if created, streaming, isDrive, total > Int64(CGFELayout.headerLength) {
             scheduleSpeculativeDriveStartupChunks(item: item, role: role, fileKey: key, total: total, headerTask: task, gen: gen)
         }
@@ -162,17 +157,18 @@ final class MediaReader: @unchecked Sendable {
         return h
     }
 
-    /// Speculatively fetches chunk 1 and the last chunk (trailing `moov` atom) at t=0 in parallel with chunk 0 on
-    /// Google Drive using the standard 1 MiB CGFE chunk size; verifies the real header chunkSize before storing so any
-    /// non-standard chunk size is safely ignored.
+    /// Speculatively fetches the chunk after the start and the last chunk (trailing `moov` atom) at t=0 in parallel with
+    /// the start on Google Drive, using the role's CGFE chunk size; verifies the real header chunkSize before storing so
+    /// any other chunk size is safely ignored. A fast version has its `moov` first, so its last chunk isn't needed.
     private func scheduleSpeculativeDriveStartupChunks(item: MediaItem, role: String, fileKey: String, total: Int64,
                                                        headerTask: Task<Data, Swift.Error>, gen: Int) {
-        let standardChunkSize = 1 << 20
-        let spec = CGFELayout(chunkSize: standardChunkSize, cipherSize: total)
-        guard spec.isWholeFile, spec.chunkCount >= 2 else { return }
-        var targets: [Int64] = [1]
+        let chunkSize = FileCrypto.chunkSize(role: role)
+        let spec = CGFELayout(chunkSize: chunkSize, cipherSize: total)
+        let next = CGFEStart.chunkCount(chunkSize: chunkSize)
+        guard spec.isWholeFile, next < spec.chunkCount else { return }
+        var targets: [Int64] = [next]
         let lastIdx = spec.chunkCount - 1
-        if lastIdx > 1 { targets.append(lastIdx) }
+        if role != "sp", lastIdx > next { targets.append(lastIdx) }
         for chunkIndex in targets {
             guard chunks.chunk(fileKey, chunkIndex) == nil else { continue }
             let taskKey = "\(fileKey)#\(chunkIndex)"
@@ -195,7 +191,7 @@ final class MediaReader: @unchecked Sendable {
                           !Task.isCancelled,
                           let master = self.library.keys?.master,
                           let r = try? CGFERandomReader(header: h, cipherSize: total, master: master),
-                          r.layout.chunkSize == standardChunkSize,
+                          r.layout.chunkSize == chunkSize,
                           r.layout.cipherRange(ofChunk: chunkIndex) == cipherRange,
                           let plain = try? r.decryptChunk(chunkIndex, sealed: sealed) else { return }
                     if self.lock.withLock({ self.headerGen[fileKey, default: 0] == gen }) {

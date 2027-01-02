@@ -15,6 +15,9 @@ public enum FileCrypto {
     /// and been checked, which took 1.5–3.5 s for 1 MiB at Telegram's speed for accounts without Premium. 256 KiB
     /// starts four times sooner for 28 bytes more per chunk. Readers take the size from each file's header.
     public static let fastVersionChunkSize = 256 << 10
+    /// The chunk size a role's file is written with, for `CloudUploader` and for readers that ask for more than the
+    /// header before they have it. Files from before fast versions had smaller chunks say so in their header.
+    public static func chunkSize(role: String) -> Int { role == "sp" ? fastVersionChunkSize : defaultChunkSize }
     static let headerLength = 4 + 1 + 4 + 16
     static let overheadPerChunk = 12 + 16
 

@@ -133,6 +133,42 @@ public struct CGFERandomReader: Sendable {
     }
 }
 
+/// The start of a stored CGFE file, about 1 MiB: the header and as many whole chunks as that holds. Fast versions are
+/// written in 256 KiB chunks and everything else in 1 MiB ones, so one request brings four chunks or one.
+public struct CGFEStart: Sendable {
+    static let target = 1 << 20
+
+    public let header: Data
+    /// The first chunks, decrypted, in order. Never empty.
+    public let chunks: [Data]
+
+    /// How many chunks of `chunkSize` a start holds.
+    public static func chunkCount(chunkSize: Int) -> Int64 { Int64(max(1, target / chunkSize)) }
+
+    /// How many bytes to fetch. A shorter file is its own start.
+    public static func length(cipherSize: Int64, chunkSize: Int) -> Int64 {
+        min(cipherSize, Int64(CGFELayout.headerLength) + chunkCount(chunkSize: chunkSize) * Int64(chunkSize + CGFELayout.overhead))
+    }
+
+    /// The header says which chunk size the file really has; a chunk that is cut short at the end is left out.
+    /// Nil when not even the first chunk is whole, or it doesn't open with this key.
+    public init?(_ bytes: Data, cipherSize: Int64, master: SymmetricKey) {
+        let bytes = Data(bytes)
+        guard let reader = try? CGFERandomReader(header: bytes, cipherSize: cipherSize, master: master) else { return nil }
+        var chunks: [Data] = []
+        for i in 0 ..< reader.layout.chunkCount {
+            let range = reader.layout.cipherRange(ofChunk: i)
+            guard range.upperBound <= Int64(bytes.count),
+                  let plain = try? reader.decryptChunk(i, sealed: bytes.subdata(in: Int(range.lowerBound)..<Int(range.upperBound)))
+            else { break }
+            chunks.append(plain)
+        }
+        guard !chunks.isEmpty else { return nil }
+        header = reader.header
+        self.chunks = chunks
+    }
+}
+
 /// The last few decrypted CGFE chunks, least recently used dropped first. Small on purpose (a few MiB): it only has
 /// to cover the pieces a player asks for around its playhead.
 public final class DecryptedChunkCache: @unchecked Sendable {
