@@ -174,6 +174,7 @@ struct LelvoApp: App {
                 env.search.stopForeground()
                 env.originalsCache.flush()
                 env.thumbnailCache.flush()
+                env.videoStarts.flush()
                 if model.onboardingComplete {
                     BackgroundTasks.scheduleAll()
                     // SQLite count off the main thread; books the stuck reminder from what is still waiting.

@@ -167,6 +167,12 @@ public struct CGFEStart: Sendable {
         header = reader.header
         self.chunks = chunks
     }
+
+    /// The name a start is kept under on this device, for one stored file of one size. Hashed because cache file names
+    /// are cut to 120 characters, and the object names of S3 or WebDAV can be paths that only differ after that.
+    public static func cacheKey(_ ref: ObjectRef, cipherSize: Int64) -> String {
+        IndexCodec.sha256Hex(Data("\(ref.provider.rawValue)/\(ref.id)/\(cipherSize)".utf8))
+    }
 }
 
 /// The last few decrypted CGFE chunks, least recently used dropped first. Small on purpose (a few MiB): it only has

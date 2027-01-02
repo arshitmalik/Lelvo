@@ -26,10 +26,13 @@ final class MediaReader: @unchecked Sendable {
     /// Decrypted chunks of E2E resources, keyed by item+role. 16 MiB holds a screenful of preloaded Drive video starts
     /// plus the active playhead, so reopening or tapping a preloaded Drive video starts without re-downloading.
     private let chunks = DecryptedChunkCache(limit: 16 << 20)
+    /// The sealed start of Drive videos that were played or preloaded. Telegram videos have TDLib's own files for this.
+    private let videoStarts: LRUDiskCache
 
-    init(td: TDService, library: LibraryService) {
+    init(td: TDService, library: LibraryService, videoStarts: LRUDiskCache) {
         self.td = td
         self.library = library
+        self.videoStarts = videoStarts
     }
 
     enum ReadError: LocalizedError {
@@ -125,13 +128,19 @@ final class MediaReader: @unchecked Sendable {
                 // On Drive, fetch the 25-byte header and the first ~1 MiB of sealed chunks in one HTTPS request, then seed
                 // them in the cache so AVPlayer's 2-byte probe and initial playback need zero extra round-trips.
                 if isDrive, total > Int64(CGFELayout.headerLength) {
+                    let master = self.library.keys?.master
+                    let keptKey = CGFEStart.cacheKey(ps[0].ref, cipherSize: total)
+                    if let master, let kept = self.keptStart(keptKey, cipherSize: total, master: master) {
+                        self.seed(kept, key: key, gen: g)
+                        return kept.header
+                    }
                     let raw = try await self.readStream(item, role: role, range: 0..<CGFEStart.length(cipherSize: total, chunkSize: FileCrypto.chunkSize(role: role)),
                                                         priority: 32, streaming: streaming)
                     guard raw.count >= CGFELayout.headerLength else { throw CryptoError.truncated }
-                    if let master = self.library.keys?.master,
-                       let start = CGFEStart(raw, cipherSize: total, master: master),
-                       self.lock.withLock({ self.headerGen[key, default: 0] == g }) {
-                        for (i, plain) in start.chunks.enumerated() { self.chunks.store(key, Int64(i), plain) }
+                    if let master, let start = CGFEStart(raw, cipherSize: total, master: master), self.seed(start, key: key, gen: g),
+                       // Only for a player or the grid's preload: one export would push out every video the user opened.
+                       streaming, item.locked != true {
+                        _ = try? self.videoStarts.store(data: raw, for: keptKey, ext: "cge")
                     }
                     return Data(raw.prefix(CGFELayout.headerLength))
                 }
@@ -155,6 +164,33 @@ final class MediaReader: @unchecked Sendable {
             if headerGen[key, default: 0] == gen { headers[key] = h }
         }
         return h
+    }
+
+    /// Puts a start's chunks where the player reads them. False when the file was replaced meanwhile (`forget`).
+    @discardableResult
+    private func seed(_ start: CGFEStart, key: String, gen: Int) -> Bool {
+        guard lock.withLock({ headerGen[key, default: 0] == gen }) else { return false }
+        for (i, plain) in start.chunks.enumerated() { chunks.store(key, Int64(i), plain) }
+        return true
+    }
+
+    /// A start kept by an earlier play. A damaged copy is dropped and fetched again.
+    private func keptStart(_ keptKey: String, cipherSize: Int64, master: SymmetricKey) -> CGFEStart? {
+        guard let url = videoStarts.url(for: keptKey) else { return nil }
+        if let bytes = try? Data(contentsOf: url), let start = CGFEStart(bytes, cipherSize: cipherSize, master: master) { return start }
+        videoStarts.remove(keptKey)
+        return nil
+    }
+
+    /// Chunk 0 of a Drive video from memory, or from the kept start when later videos pushed it out of memory.
+    private func firstChunk(_ item: MediaItem, role: String) -> Data? {
+        let key = "\(item.id)/\(role)"
+        if let plain = chunks.chunk(key, 0) { return plain }
+        let total = streamSize(item, role: role)
+        guard let part = parts(item, role: role).first, part.provider != .telegram, let master = library.keys?.master,
+              let kept = keptStart(CGFEStart.cacheKey(part.ref, cipherSize: total), cipherSize: total, master: master) else { return nil }
+        seed(kept, key: key, gen: lock.withLock { headerGen[key, default: 0] })
+        return kept.chunks.first
     }
 
     /// Speculatively fetches the chunk after the start and the last chunk (trailing `moov` atom) at t=0 in parallel with
@@ -515,9 +551,8 @@ final class MediaReader: @unchecked Sendable {
                 guard let r = try? await reader(item, role: role, streaming: true) else { return false }
                 let size = r.layout.plaintextSize
                 guard size > 0, !Task.isCancelled else { return false }
-                let fileKey = "\(item.id)/\(role)"
                 let head0: Data
-                if let cached0 = chunks.chunk(fileKey, 0) {
+                if let cached0 = firstChunk(item, role: role) {
                     head0 = cached0
                 } else if let fetched = try? await read(item, role: role, range: 0..<min(size, Int64(1 << 20)), priority: 16, streaming: true) {
                     head0 = fetched
@@ -565,7 +600,7 @@ final class MediaReader: @unchecked Sendable {
                 let fileKey = "\(item.id)/\(role)"
                 // Chunk 0 is already decrypted in `chunks`; inspect it to immediately schedule trailing `moov`
                 // chunks AND chunk 1 in parallel while AVPlayer finishes setup.
-                if let plain0 = chunks.chunk(fileKey, 0) {
+                if let plain0 = firstChunk(item, role: role) {
                     if let tail = MovieLayout.trailingIndexRange(prefix: plain0, totalSize: r.layout.plaintextSize),
                        tail.count <= 4 << 20 {
                         for idx in r.layout.chunks(coveringPlaintext: tail) {
@@ -633,6 +668,9 @@ final class MediaReader: @unchecked Sendable {
             headerTasks.removeValue(forKey: key)?.cancel()
         }
         chunks.remove(file: key)
+        if let part = parts(item, role: role).first, part.provider != .telegram {
+            videoStarts.remove(CGFEStart.cacheKey(part.ref, cipherSize: streamSize(item, role: role)))
+        }
     }
 
     func forgetCaches() {

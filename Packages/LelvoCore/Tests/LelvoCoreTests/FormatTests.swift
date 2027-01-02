@@ -315,6 +315,30 @@ func sampleMeta() -> CaptionMeta {
         #expect(CGFEStart(cipher.prefix(5000), cipherSize: size, master: key) == nil)
         #expect(CGFEStart(Data(), cipherSize: size, master: key) == nil)
     }
+
+    /// Kept on disk and read back, a start is the same start; it stays sealed there.
+    @Test func keptStartsDontMixUp() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = LRUDiskCache(directory: dir, capacity: 10 << 20)
+        // Two objects whose names are the same for longer than a cache file name, and one name used again.
+        let folder = String(repeating: "Lelvo/", count: 30)
+        let files: [(ref: ObjectRef, size: Int)] = [(ObjectRef(provider: .s3, id: folder + "a.cg"), 10), (ObjectRef(provider: .s3, id: folder + "b.cg"), 10),
+                                                    (ObjectRef(provider: .s3, id: folder + "b.cg"), 11), (ObjectRef(provider: .drive, id: folder + "b.cg"), 11)]
+        var sealed: [Data] = []
+        for (i, file) in files.enumerated() {
+            let cipher = try FileCrypto.encrypt(data: Data(repeating: UInt8(i), count: file.size), masterKey: key)
+            sealed.append(cipher)
+            try cache.store(data: cipher, for: CGFEStart.cacheKey(file.ref, cipherSize: Int64(cipher.count)), ext: "cge")
+        }
+        #expect(cache.count == files.count)
+        for (i, file) in files.enumerated() {
+            let url = try #require(cache.url(for: CGFEStart.cacheKey(file.ref, cipherSize: Int64(sealed[i].count))))
+            let bytes = try Data(contentsOf: url)
+            #expect(bytes == sealed[i])
+            #expect(try #require(CGFEStart(bytes, cipherSize: Int64(bytes.count), master: key)).chunks == [Data(repeating: UInt8(i), count: file.size)])
+        }
+    }
 }
 
 @Suite struct SplitLayoutTests {

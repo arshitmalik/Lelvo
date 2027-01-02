@@ -445,13 +445,14 @@ final class CloudMediaService: @unchecked Sendable {
     struct CacheUsage {
         let thumbnails: Int64
         let originals: Int64
+        let videoStarts: Int64
         let telegram: Int64
         let staging: Int64
-        var total: Int64 { thumbnails + originals + telegram + staging }
+        var total: Int64 { thumbnails + originals + videoStarts + telegram + staging }
     }
 
     var cacheUsage: CacheUsage {
-        CacheUsage(thumbnails: env.thumbnailCache.totalSize, originals: env.originalsCache.totalSize,
+        CacheUsage(thumbnails: env.thumbnailCache.totalSize, originals: env.originalsCache.totalSize, videoStarts: env.videoStarts.totalSize,
                    telegram: env.td.storageUsage(), staging: env.stagingUsage())
     }
 
@@ -467,6 +468,7 @@ final class CloudMediaService: @unchecked Sendable {
         memory.removeAllObjects()
         env.thumbnailCache.clear()
         env.originalsCache.clear()
+        env.videoStarts.clear()
         try? FileManager.default.removeItem(at: lockedTempDirectory)
         await env.td.clearAllFiles()
         env.clearStagingIfIdle()

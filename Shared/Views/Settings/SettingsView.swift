@@ -1927,6 +1927,9 @@ struct StorageSettingsView: View {
             Section {
                 LabeledContent("Thumbnails", value: usage.map { Format.bytes($0.thumbnails) } ?? "…")
                 LabeledContent("Viewed photos", value: usage.map { Format.bytes($0.originals) } ?? "…")
+                if let starts = usage?.videoStarts, starts > 0 {
+                    LabeledContent("Video starts (150 MB at most)", value: Format.bytes(starts))
+                }
                 LabeledContent(StorageWords.current.cachedFilesLabel, value: usage.map { Format.bytes($0.telegram) } ?? "…")
                 if let staging = usage?.staging, staging > 0 {
                     LabeledContent("Temporary upload files", value: Format.bytes(staging))

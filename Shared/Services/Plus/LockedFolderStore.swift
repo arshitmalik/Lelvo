@@ -102,6 +102,8 @@ final class LockedFolderStore: ObservableObject {
             AppEnvironment.shared.thumbnailCache.remove(CloudMediaService.thumbnailKey(item))
             for role in ["o", "d", "e", "pv", "sp"] {
                 AppEnvironment.shared.originalsCache.remove(CloudMediaService.originalKey(item, role: role))
+                // Also the start of the video kept on this device.
+                AppEnvironment.shared.reader.forget(item, role: role)
             }
         }
         if !cloud.isEmpty { AppEnvironment.shared.reader.forgetCaches() }
